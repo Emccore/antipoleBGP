@@ -40,6 +40,7 @@ VERSION = "1.0.0"
 DEFAULT_CONF = "/etc/antipole-dns/dns.yaml"
 GEOSITE_URL = "https://raw.githubusercontent.com/Loyalsoldier/v2ray-rules-dat/release/direct-list.txt"
 BLOCKLIST_URL = "https://raw.githubusercontent.com/StevenBlack/hosts/master/hosts"
+WILDBLOCK_URL = "https://raw.githubusercontent.com/hagezi/dns-blocklists/main/wildcard/multi.txt"
 DOT_HANDSHAKE_TIMEOUT = 5
 QUERY_TIMEOUT = 4
 
@@ -87,12 +88,18 @@ def render_mosdns(cfg):
     A(f"        - {_q(cfg.get('geosite_cn', ''))}")
     A("")
     if bl.get("enabled"):
-        A("  # 广告与跟踪域名拦截：hosts 插件命中返回空地址（0.0.0.0），未命中继续")
+        A("  # 广告与跟踪域名拦截：hosts 精确匹配（返回 0.0.0.0）+ 泛化匹配（返回 NXDOMAIN）")
         A("  - tag: blocklist_hosts")
         A("    type: hosts")
         A("    args:")
         A("      files:")
         A(f"        - {_q(bl.get('file', ''))}")
+        if bl.get("wild_file"):
+            A("  - tag: blocklist_wild")
+            A("    type: domain_set")
+            A("    args:")
+            A("      files:")
+            A(f"        - {_q(bl.get('wild_file'))}")
         A("")
     A("  # 缓存：重复查询加速，启用 lazy 过期策略")
     A("  - tag: cache")
@@ -127,6 +134,9 @@ def render_mosdns(cfg):
     A("    args:")
     if bl.get("enabled"):
         A("      - exec: $blocklist_hosts")
+        if bl.get("wild_file"):
+            A('      - matches: "qname $blocklist_wild"')
+            A("        exec: reject 3")
         A("      - matches: has_resp")
         A("        exec: accept")
     A("      - exec: $cache")
@@ -738,6 +748,37 @@ def _fetch(url):
         return r.read().decode("utf-8", errors="replace")
 
 
+def _to_mosdns_domainset(text):
+    """v2ray 域名列表 → mosdns domain_set（domain:/full: 前缀行）。"""
+    lines = []
+    for raw in text.splitlines():
+        s = raw.strip()
+        if not s or s.startswith(("#", "!")):
+            continue
+        if s.startswith("+.") or s.startswith("."):
+            lines.append("domain:" + s.lstrip("+."))
+        elif s.startswith(("full:", "domain:", "keyword:", "regexp:")):
+            lines.append(s)
+        elif "/" in s or "=" in s:
+            continue
+        else:
+            lines.append("full:" + s)
+    return "\n".join(dict.fromkeys(lines)) + "\n"
+
+
+def _to_wild_domainset(text):
+    """hagezi wildcard 列表（*.domain）→ mosdns domain_set（domain: 泛化行）。"""
+    lines = []
+    for raw in text.splitlines():
+        s = raw.strip()
+        if not s or s.startswith(("#", "!")):
+            continue
+        s = s.lstrip("*").lstrip(".")
+        if s and "." in s and "/" not in s:
+            lines.append("domain:" + s)
+    return "\n".join(dict.fromkeys(lines)) + "\n"
+
+
 def _to_hosts_blocklist(text):
     """hosts/域名列表 → mosdns hosts 插件文件（格式：域名 0.0.0.0，IP 在行尾）。"""
     skip = {"localhost", "localhost.localdomain", "local", "broadcasthost",
@@ -761,10 +802,10 @@ def _to_hosts_blocklist(text):
     return "\n".join(dict.fromkeys(lines)) + "\n"
 
 
-def _update_table(url, dest, label, convert=True):
+def _update_table(url, dest, label, converter=None):
     print(f"下载 {label}：{url}")
     text = _fetch(url)
-    data = _to_hosts_blocklist(text) if convert else text
+    data = converter(text) if converter else text
     n = data.count("\n")
     if os.path.exists(dest):
         shutil.copy2(dest, dest + ".bak")
@@ -777,7 +818,7 @@ def _update_table(url, dest, label, convert=True):
 
 def cmd_geosite(cfg, args):
     dest = cfg.get("geosite_cn") or "/etc/antipole-dns/geosite_cn.txt"
-    n = _update_table(args.url or GEOSITE_URL, dest, "国内分流表")
+    n = _update_table(args.url or GEOSITE_URL, dest, "国内分流表", converter=_to_mosdns_domainset)
     print(f"国内分流表已更新（{n} 条）。运行 dnsctl apply 或 systemctl reload mosdns 生效。")
     if not args.no_reload and sh("systemctl is-active mosdns").stdout.strip() == "active":
         r = sh("systemctl reload mosdns")
@@ -787,7 +828,13 @@ def cmd_geosite(cfg, args):
 def cmd_blocklist(cfg, args):
     bl = cfg.get("blocklist", {})
     dest = bl.get("file") or "/etc/antipole-dns/blocklist.txt"
-    n = _update_table(args.url or BLOCKLIST_URL, dest, "广告拦截表")
+    n = _update_table(args.url or BLOCKLIST_URL, dest, "广告拦截表（精确）",
+                      converter=_to_hosts_blocklist)
+    wild = bl.get("wild_file")
+    if wild:
+        nw = _update_table(args.wild_url or WILDBLOCK_URL, wild, "广告拦截表（泛化）",
+                           converter=_to_wild_domainset)
+        n += nw
     if args.enable and not bl.get("enabled"):
         bl["enabled"] = True
         print("已在运行内存中开启拦截，但请编辑配置文件把 blocklist.enabled 改为 true 以持久化，再 dnsctl apply")
@@ -834,6 +881,7 @@ def main():
     p = sub.add_parser("blocklist", help="广告拦截表")
     p.add_argument("action", choices=["update"])
     p.add_argument("--url")
+    p.add_argument("--wild-url")
     p.add_argument("--enable", action="store_true")
     p.set_defaults(fn=lambda a, c: cmd_blocklist(c, a) if a.action == "update" else None)
 
