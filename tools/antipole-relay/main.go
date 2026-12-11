@@ -43,14 +43,10 @@ const (
 	// 客户端回连首行读取超时与最大长度
 	relayTokenTimeout = 15 * time.Second
 	relayTokenMaxLen  = 128
-	// 收发缓冲区大小与攒批期限：期限越长单次读写越大、CPU 越低，代价是多几
-	// 毫秒的流水线延迟（对吞吐无影响，只作用于持续大流量）。
-	// 实测（单 vCPU 小机器）每次循环除读写外还要付十几个调度/轮询系统调用，
-	// 单次调用约数十微秒，因此把块攒大比零拷贝更划算：基准 4ms，检测到吞吐
-	// 型流量（大块）时自动放大到 4 倍，小块交互流量立即回落到基准。
-	// 缓冲区策略：空闲/交互连接每方向只常驻 4KB；检测到持续积压（连续两次读满）
-	// 才从池里借 256KB 大缓冲，块回落即归还——数万并发连接时内存不随连接数
-	// 线性膨胀，吞吐型流量仍可获得大块。
+	// 收发缓冲与攒批：基准期限 4ms（吞吐型流量自动放大 4 倍，交互流量立即回落），
+	// 大块降低系统调用次数，代价仅数毫秒流水线延迟。
+	// 缓冲按需升降档：常驻 4KB，持续积压时借 256KB 池化大缓冲，回落即归还，
+	// 数万并发连接内存不随连接数线性膨胀。
 	copyBufIdle           = 4 << 10
 	copyBufMax            = 256 << 10
 	coalesceBurstFloor    = 4 << 10  // 小于此值视为交互型流量
@@ -69,10 +65,8 @@ var bulkBufPool = sync.Pool{New: func() any {
 // bulkPause 攒批基准期限，可由 -bulk-pause-ms 覆盖（0 = 不攒批）。
 var bulkPause = 4 * time.Millisecond
 
-// spliceEnable splice 零拷贝开关（-splice）。默认关闭：实测 5MB/s 级 WAN
-// 瓶颈链路上 splice 反而 20ms/MB（排空速率受限，1MB 管道填不满，模式碎片化
-// + poller 挂起/唤醒次数显著增加）；read+自适应攒批在同链路 5.0 ms/MB 最优。
-// 回环/内网等高吞吐场景可开 -splice=true（数据不过用户态）。
+// spliceEnable splice 零拷贝开关（-splice）。默认关闭：WAN 瓶颈链路实测反而
+// 20ms/MB（排空受限致管道难以填满）；高吞吐内网/回环场景可开启。
 var spliceEnable = false
 
 // ---------------------------------------------------------------- IPC 报文
@@ -261,12 +255,8 @@ func (rep *statReporter) run() {
 
 // ---------------------------------------------------------------- 字节搬运
 
-// copyDirection 单方向搬运：按“攒批”方式读取，避免一有数据就立刻读出来。
-//
-// 内核只在数据到达时才唤醒读端，若每次都马上读走，单次读往往只有几 KB，
-// 每 KB 都要付出 read+write+事件唤醒的固定代价（实测 3.4KB/次时约 30us/KB）。
-// 这里给读设置一个短期限（配合 io.ReadFull），让内核把数据攒成大块再交付，
-// 空闲时则去掉期限阻塞等待，不空转。
+// copyDirection 单方向搬运：短期限攒批读取——限期内内核积攒大块交付，
+// 降低每 KB 的固定系统调用开销；空闲时无限期阻塞等待，不空转。
 func copyDirection(dst io.Writer, src net.Conn, counter *int64, limiter *rateLimiter, st *dirStats) error {
 	idle := make([]byte, copyBufIdle)
 	buf := idle

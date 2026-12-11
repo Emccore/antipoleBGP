@@ -1,15 +1,8 @@
 //go:build linux
 
-// 内核态零拷贝搬运：splice 把数据从源 socket 直接送进目标 socket，
-// 全程不经过用户态（节省 2 次内存拷贝）。V3.6 曾尝试 splice 但未达预期，
-// 原因是未做攒批——每次 splice 仅获取约 3KB，系统调用次数反而显著增加。
-// 本版做法：
-//   - 只在「有积压」时切入（上次 read 满 256KB 才算有积压），平时仍走
-//     read/write 循环，交互流量零影响；
-//   - 每方向持有一条 1MB 大管道（池化复用），填满再排空，每 MB 只有
-//     2 次 splice 系统调用；
-//   - EAGAIN 交给 netpoller 等待（RawConn.Read/Write 回调返回 false），
-//     不空转、不阻塞 OS 线程。
+// 内核态零拷贝搬运：splice 直接在两个 socket 间搬运，不经用户态。
+// 仅在持续积压时启用（1MB 池化管道，每 MB 仅 2 次系统调用）；
+// EAGAIN 交给 netpoller 等待，不空转、不阻塞 OS 线程。
 package main
 
 import (
@@ -66,9 +59,8 @@ func putSplicePipe(p *splicePipe) {
 // 返回搬运字节数与错误；EOF 以 io.EOF 语义返回，与 read 循环一致。
 // 限速不走此路径（调用方保证 limiter.rate<=0）。
 //
-// 死锁要点：填循环遇到 EAGAIN 必须**立即返回执行排空**，绝不能挂载 poller 等待
-// 源数据——否则"管道没填满→不排空→不读源→源侧窗口满不发→永远填不满"
-// 形成互等死锁。排空阶段挂载 poller 等待可写是安全的（dst 可写仅依赖对端消费）。
+// 死锁要点：填阶段遇 EAGAIN 必须立即返回排空（否则与上游互等）；
+// 排空阶段挂 poller 等待可写是安全的。
 func splicePump(src, dst rawConnConn) (int64, error) {
 	sp := getSplicePipe()
 	if sp == nil {
