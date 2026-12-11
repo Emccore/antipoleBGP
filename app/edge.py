@@ -253,12 +253,17 @@ def _vless_listen() -> str:
 
 async def ensure_listen_addr():
     """确保 VLESS 入站地址在机（/128 上 lo）：动态主地址随实例重建变化，
-    BGP /48 内固定地址才是稳定接入点。幂等，服务每次启动都会执行。"""
+    BGP /48 内固定地址才是稳定接入点。幂等，服务每次启动都会执行。
+
+    地址守护先于本函数初始化，若只挂地址不登记集合，入站包会在 prerouting
+    被丢弃（地址可达但端口不通）。此处补登记，避免重启后 VLESS 失联。
+    """
     from . import net
     addr = (_x().get("listen") or "").strip()
     if not addr or addr == "::":
         return
     await net.ensure_local_v6(addr)
+    await net.addr_guard_add(addr)
 
 
 def _kp(name: str) -> Path:
