@@ -133,9 +133,8 @@ def ssl_context(opt):
     return ctx
 
 
-# SLA 目标下的链路参数：心跳与探测都要「快发现、快恢复」。
-# 中间设备（家用 NAT/运营商防火墙）的 TCP 表项普遍 30~60s 就回收，
-# 应用层心跳必须比其更密；内核 keepalive 各平台默认普遍长达 2 小时，须显式设定。
+# 链路保活参数：NAT/防火墙 TCP 表项普遍 30~60s 回收，应用层心跳须更密；
+# 内核 keepalive 各平台默认过长，须显式设定。
 PING_INTERVAL = 15          # 应用层心跳（秒）：密到足以保住 NAT 表项、疏到不构成流量
 KA_IDLE = 10                # 内核 keepalive 空闲多久后开始探测（秒）
 KA_INTVL = 3                # 探测间隔（秒）
@@ -847,9 +846,8 @@ async def request_cert(opt) -> int:
 
 
 async def run(opt):
-    # SLA 策略：闪断（网络抖动、NAT 表项回收）用 1s/2s/3s 快速重试把恢复时间压到
-    # 秒级；连续快速重试仍失败说明是较长的故障，转入指数退避（retry 起步、30s 封顶）
-    # 避免服务端过载。SLA 统计跨所有重连共享，状态行持续可见。
+    # SLA 策略：闪断用 1s/2s/3s 快速重试秒级恢复；持续故障转入指数退避（30s 封顶）。
+    # SLA 统计跨所有重连共享，状态行持续可见。
     base = max(1, opt.retry)
     sla = SlaStats()
     sla.up_since = time.monotonic()
