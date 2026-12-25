@@ -16,6 +16,7 @@ import (
 	"bufio"
 	"bytes"
 	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"flag"
 	"fmt"
@@ -561,6 +562,8 @@ type Relay struct {
 
 	// 清洗引流并发上限：避免大量异常连接同时占用内存/套接字
 	divertSem chan struct{}
+	// 清洗引流 mTLS 配置（nil 表示未启用）
+	scrubTLS *tls.Config
 
 	idCounter uint64
 
@@ -854,7 +857,20 @@ func (relay *Relay) servePublic(pub *publicConn) {
 // 不进入用户隧道，也不向公网回包；60s 无数据或对端关闭即结束。
 func (relay *Relay) runDivert(pub *publicConn, addr string) {
 	defer pub.conn.Close()
-	conn, err := net.DialTimeout("tcp", addr, 1500*time.Millisecond)
+	dialer := &net.Dialer{Timeout: 1500 * time.Millisecond}
+	var conn net.Conn
+	var err error
+	if relay.scrubTLS != nil {
+		host, _, herr := net.SplitHostPort(addr)
+		if herr != nil {
+			return
+		}
+		cfg := relay.scrubTLS.Clone()
+		cfg.ServerName = host
+		conn, err = tls.DialWithDialer(dialer, "tcp", addr, cfg)
+	} else {
+		conn, err = dialer.Dial("tcp", addr)
+	}
 	if err != nil {
 		return
 	}
@@ -1253,6 +1269,9 @@ func main() {
 	statFile := flag.String("stat-file", "", "块大小埋点输出文件（留空关闭）")
 	bulkPauseMs := flag.Int("bulk-pause-ms", 4, "攒批停读基准毫秒数（0 = 不攒批）")
 	relayBind := flag.String("relay-bind", "", "中继监听地址（逗号分隔；留空 = 双栈通配）")
+	scrubCA := flag.String("scrub-ca", "", "清洗引流 mTLS CA 证书路径")
+	scrubCert := flag.String("scrub-cert", "", "清洗引流 mTLS 客户端证书路径")
+	scrubKey := flag.String("scrub-key", "", "清洗引流 mTLS 客户端私钥路径")
 	flag.BoolVar(&spliceEnable, "splice", false,
 		"内核 splice 零拷贝（高吞吐链路可开；WAN 瓶颈链路实测反而劣化，默认关闭）")
 	flag.Parse()
@@ -1267,6 +1286,29 @@ func main() {
 	}
 
 	relay := newRelay()
+	if *scrubCA != "" || *scrubCert != "" || *scrubKey != "" {
+		if *scrubCA == "" || *scrubCert == "" || *scrubKey == "" {
+			log.Fatal("清洗引流 mTLS 需同时指定 -scrub-ca、-scrub-cert、-scrub-key")
+		}
+		caPEM, err := os.ReadFile(*scrubCA)
+		if err != nil {
+			log.Fatalf("读取清洗 mTLS CA 失败: %v", err)
+		}
+		pool := x509.NewCertPool()
+		if !pool.AppendCertsFromPEM(caPEM) {
+			log.Fatal("清洗 mTLS CA 证书格式无效")
+		}
+		cert, err := tls.LoadX509KeyPair(*scrubCert, *scrubKey)
+		if err != nil {
+			log.Fatalf("加载清洗 mTLS 客户端证书失败: %v", err)
+		}
+		relay.scrubTLS = &tls.Config{
+			RootCAs:      pool,
+			Certificates: []tls.Certificate{cert},
+			MinVersion:   tls.VersionTLS12,
+		}
+		log.Printf("清洗引流 mTLS 已启用: ca=%s cert=%s", *scrubCA, *scrubCert)
+	}
 
 	// 中继监听：客户端带 nonce 回连的入口。默认由控制面收敛到本机业务地址
 	// （-relay-bind），不在用户 /128 上占端口；留空时保持双栈通配。

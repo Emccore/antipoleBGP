@@ -220,6 +220,7 @@ class AbuseGuard:
 
 GUARD = None
 SCRUB = None
+SCRUB_TLS = None
 
 
 class ScrubGuard:
@@ -258,12 +259,24 @@ class ScrubGuard:
 
 
 def setup_guard(cfg: dict):
-    global GUARD, SCRUB
+    global GUARD, SCRUB, SCRUB_TLS
     GUARD = AbuseGuard(cfg)
     sc = cfg.get("scrub") or {}
     SCRUB = (ScrubGuard(cfg)
              if sc.get("enabled") and str(sc.get("guard_sock") or "").strip()
              else None)
+    SCRUB_TLS = None
+    ca = str(sc.get("tls_ca") or "").strip()
+    cert = str(sc.get("tls_cert") or "").strip()
+    key = str(sc.get("tls_key") or "").strip()
+    if ca and cert and key:
+        try:
+            ctx = ssl.create_default_context(cafile=ca)
+            ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+            ctx.load_cert_chain(cert, key)
+            SCRUB_TLS = ctx
+        except (OSError, ssl.SSLError, ValueError) as e:
+            print(f"[scrub] 清洗 mTLS 客户端证书加载失败：{e}")
 
 
 # ============================================================
@@ -902,6 +915,13 @@ class RelayLink:
                 key = (_tun().get("key") or "").strip()
                 if cert and key:
                     argv += ["-cert", cert, "-key", key]
+                # 清洗引流 mTLS（主节点与从节点死端口之间全链路加密）
+                sc = (CFG.get("scrub") or {})
+                sc_ca = str(sc.get("tls_ca") or "").strip()
+                sc_cert = str(sc.get("tls_cert") or "").strip()
+                sc_key = str(sc.get("tls_key") or "").strip()
+                if sc_ca and sc_cert and sc_key:
+                    argv += ["-scrub-ca", sc_ca, "-scrub-cert", sc_cert, "-scrub-key", sc_key]
                 if stat_file:
                     argv += ["-stat-file", stat_file]
                 try:
@@ -1610,8 +1630,11 @@ class PublicProtocol(asyncio.Protocol):
             host, _, port_text = target.rpartition(":")
             if host.startswith("[") and host.endswith("]"):
                 host = host[1:-1]
+            kwargs = {}
+            if SCRUB_TLS is not None:
+                kwargs = {"ssl": SCRUB_TLS, "server_hostname": host}
             _, writer = await asyncio.wait_for(
-                asyncio.open_connection(host, int(port_text)), timeout=1.5)
+                asyncio.open_connection(host, int(port_text), **kwargs), timeout=1.5)
             while not self.closed:
                 try:
                     data = await asyncio.wait_for(self.scrub_queue.get(), timeout=60)

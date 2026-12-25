@@ -54,7 +54,7 @@ DEFAULT_CFG = {
     "lang": "ZH-CN",
     "remember": True,
 }
-__version__ = "1.8"
+__version__ = "1.9"
 
 BG_ASSETS = {"day": "bg-day.jpg", "dusk": "bg-dusk.jpg", "night": "bg-night.jpg"}
 BG_PERIOD_LABELS = {"day": "白天", "dusk": "傍晚", "night": "夜晚"}

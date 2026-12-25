@@ -56,6 +56,7 @@ scrub:
   enabled: false                 # 启用后 systemctl enable --now antipole-scrub
   listen_addr: "127.0.0.1"       # 独立入口监听地址（全站保护模式下可保持回环）
   control_bind: ""               # 从节点回连控制口绑定地址（远程从节点填 "::"）
+  advertise_host: ""             # 主节点对外公网地址（add-node 自动下发给从节点）
   master_host: ""                # 从节点回连地址（留空 = listen_addr）
   control_token: ""              # 从节点注册令牌（远程部署时务必设置）
   guard_sock: ""                 # 全站引流决策 Unix socket（如 /run/antipole-scrub.sock）
@@ -66,6 +67,12 @@ scrub:
   global_threshold_cps: 300      # 全部映射站点合计每秒新建连接阈值
   window_s: 5                    # 判定窗口（秒）
   max_diversion: 80              # 攻击期引流比例上限（%），其余回退正常转发防误伤
+  max_mbps: 80                   # 单个从节点最高清洗速率（Mbps，全连接共享）
+  quota_gb: 100                  # 单个从节点每月引流流量上限（GB，自然月重置）
+  usage_file: ""                 # 从节点用量持久化文件，如 /root/antipole/scrub-usage.json
+  tls_ca: ""                     # 清洗集群 mTLS CA 证书（主/从同时配置才启用）
+  tls_cert: ""                   # 本节点 mTLS 证书
+  tls_key: ""                    # 本节点 mTLS 私钥
   state_file: /run/antipole-scrub.json
   replicas:
     - {name: S1, host: "127.0.0.1", bind_host: "", share: 25, dead_ports: [19101, 19102]}

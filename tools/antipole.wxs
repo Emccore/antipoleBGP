@@ -2,7 +2,7 @@
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
   <Package Name="antipoleBGP 隧道客户端"
            Manufacturer="Emccore"
-           Version="3.26.0"
+           Version="3.27.0"
            UpgradeCode="B7A1C7E2-4F63-4C1B-9C2A-6D5E8F0A1B23"
            Scope="perUser"
            Language="2052"

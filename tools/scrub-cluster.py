@@ -31,6 +31,7 @@ import json
 import os
 import random
 import signal
+import ssl
 import sys
 import time
 from pathlib import Path
@@ -54,6 +55,12 @@ DEFAULTS = {
     "global_threshold_cps": 300,   # 全部站点合计每秒新建连接阈值
     "window_s": 5,
     "max_diversion": 80,
+    "max_mbps": 80,                # 单个从节点最高清洗速率（Mbps）
+    "quota_gb": 100,               # 单个从节点每月引流流量上限（GB，按自然月重置）
+    "usage_file": "",              # 从节点用量持久化文件（留空仅内存统计）
+    "tls_ca": "",                  # 清洗集群 mTLS CA 证书
+    "tls_cert": "",                # 本节点证书（主节点与从节点各自配置）
+    "tls_key": "",                 # 本节点私钥
     "state_file": "/run/antipole-scrub.json",
     "replicas": [
         {"name": "S1", "host": "127.0.0.1", "bind_host": "", "share": 25, "dead_ports": [19101, 19102]},
@@ -91,6 +98,8 @@ def load_scrub(path: str) -> dict:
             "name": str(item.get("name") or f"S{idx + 1}"),
             "host": str(item.get("host") or "127.0.0.1"),
             "bind_host": str(item.get("bind_host") or ""),
+            "max_mbps": float(item.get("max_mbps") or cfg.get("max_mbps") or 80),
+            "quota_gb": float(item.get("quota_gb") or cfg.get("quota_gb") or 100),
             "share": max(0, int(item.get("share") or 1)),
             "dead_ports": ports,
         })
@@ -104,7 +113,38 @@ def load_scrub(path: str) -> dict:
     cfg["global_threshold_cps"] = max(1, int(cfg.get("global_threshold_cps") or 300))
     cfg["window_s"] = max(1, int(cfg.get("window_s") or 5))
     cfg["max_diversion"] = max(0, min(100, int(cfg.get("max_diversion") or 80)))
+    cfg["max_mbps"] = max(0.0, float(cfg.get("max_mbps") or 80))
+    cfg["quota_gb"] = max(0.0, float(cfg.get("quota_gb") or 100))
     return cfg
+
+
+class TokenRateLimiter:
+    """异步令牌桶：限制单个从节点全部引流连接合计字节速率（字节/秒）。"""
+
+    def __init__(self, rate_bps: float):
+        self.rate = float(rate_bps)
+        self.tokens = self.rate
+        self.ts = time.monotonic()
+        self.lock = asyncio.Lock()
+
+    async def consume(self, n: int):
+        if self.rate <= 0 or n <= 0:
+            return
+        async with self.lock:
+            remaining = float(n)
+            while remaining > 0:
+                now = time.monotonic()
+                self.tokens = min(self.rate, self.tokens + (now - self.ts) * self.rate)
+                self.ts = now
+                take = min(remaining, self.tokens)
+                if take > 0:
+                    self.tokens -= take
+                    remaining -= take
+                    if remaining <= 0:
+                        return
+                need = min(remaining, self.rate)
+                if self.tokens < need:
+                    await asyncio.sleep(min(max((need - self.tokens) / self.rate, 0.001), 1.0))
 
 
 def parse_addr(value: str, default_host="127.0.0.1", default_port=0):
@@ -170,19 +210,85 @@ async def replica_main(cfg: dict, name: str):
     bind_host = info.get("bind_host") or host
     dead_ports = info["dead_ports"]
     token = str(cfg.get("control_token") or "")
-    stats = {"conns": 0, "bytes": 0, "share": info["share"]}
+    max_mbps = float(info.get("max_mbps") or cfg.get("max_mbps") or 80)
+    quota_bytes = int(float(info.get("quota_gb") or cfg.get("quota_gb") or 100) * 1_000_000_000)
+    limiter = TokenRateLimiter(max_mbps * 1_000_000 / 8.0)
+    usage_file = str(cfg.get("usage_file") or "").strip()
+    period = time.strftime("%Y-%m")
+    total_bytes = 0
+    if usage_file:
+        try:
+            saved = json.loads(Path(usage_file).read_text(encoding="utf-8"))
+            if saved.get("period") == period:
+                total_bytes = int(saved.get("bytes") or 0)
+        except (OSError, ValueError):
+            total_bytes = 0
+    quota_exhausted = bool(quota_bytes > 0 and total_bytes >= quota_bytes)
+    stats = {"conns": 0, "bytes": 0, "share": info["share"],
+             "used_bytes": total_bytes, "quota_exhausted": quota_exhausted}
     stop = asyncio.Event()
 
+    def save_usage():
+        if not usage_file:
+            return
+        try:
+            path = Path(usage_file)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = path.with_suffix(".tmp")
+            tmp.write_text(json.dumps({"period": period, "bytes": total_bytes}) + "\n",
+                           encoding="utf-8")
+            tmp.replace(path)
+        except OSError:
+            pass
+
+    tls_ca = str(cfg.get("tls_ca") or "").strip()
+    tls_cert = str(cfg.get("tls_cert") or "").strip()
+    tls_key = str(cfg.get("tls_key") or "").strip()
+    server_ssl = client_ssl = None
+    if tls_ca and tls_cert and tls_key:
+        try:
+            server_ssl = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            server_ssl.minimum_version = ssl.TLSVersion.TLSv1_2
+            server_ssl.load_cert_chain(tls_cert, tls_key)
+            server_ssl.load_verify_locations(cafile=tls_ca)
+            server_ssl.verify_mode = ssl.CERT_REQUIRED
+            client_ssl = ssl.create_default_context(cafile=tls_ca)
+            client_ssl.minimum_version = ssl.TLSVersion.TLSv1_2
+            client_ssl.load_cert_chain(tls_cert, tls_key)
+        except (OSError, ssl.SSLError, ValueError) as e:
+            sys.exit(f"{info['name']} TLS 证书加载失败：{e}")
+
     async def sink(reader, writer):
-        """死端口：接收攻击流量直接丢弃，只做最小计数，不做任何回包。"""
+        """死端口：mTLS 接入，全局限速与月度流量配额内接收数据并丢弃。"""
+        nonlocal total_bytes, quota_exhausted
+        if quota_exhausted:
+            await close_writer(writer)
+            return
         stats["conns"] += 1
         try:
             while True:
                 chunk = await reader.read(65536)
                 if not chunk:
                     break
+                remain = quota_bytes - total_bytes if quota_bytes > 0 else len(chunk)
+                if remain <= 0:
+                    quota_exhausted = True
+                    stats["quota_exhausted"] = True
+                    save_usage()
+                    break
+                if len(chunk) > remain:
+                    chunk = chunk[:remain]
+                await limiter.consume(len(chunk))
+                total_bytes += len(chunk)
                 stats["bytes"] += len(chunk)
-        except (ConnectionError, OSError):
+                stats["used_bytes"] = total_bytes
+                if quota_bytes > 0 and total_bytes >= quota_bytes:
+                    quota_exhausted = True
+                    stats["quota_exhausted"] = True
+                    log(info["name"], f"月度清洗流量配额已用尽（{quota_bytes / 1e9:.1f}GB）")
+                    save_usage()
+                    break
+        except (ConnectionError, OSError, asyncio.CancelledError):
             pass
         finally:
             await close_writer(writer)
@@ -190,22 +296,27 @@ async def replica_main(cfg: dict, name: str):
     servers = []
     for port in dead_ports:
         try:
-            srv = await asyncio.start_server(sink, bind_host, port, limit=65536)
+            srv = await asyncio.start_server(sink, bind_host, port, limit=65536, ssl=server_ssl)
             servers.append(srv)
         except OSError as e:
             log(info["name"], f"死端口 {addr_str(bind_host, port)} 监听失败：{e}")
     if not servers:
         sys.exit(f"{info['name']} 所有死端口监听均失败")
-    log(info["name"], f"HeZong 清洗进程启动，死端口 {', '.join(addr_str(bind_host, p) for p in dead_ports)}"
-                       f"，份额 {info['share']:.2f}%")
+    log(info["name"], f"HeZong 清洗进程启动（{'mTLS' if server_ssl else '明文'}），"
+                       f"死端口 {', '.join(addr_str(bind_host, p) for p in dead_ports)}，"
+                       f"份额 {info['share']:.2f}%，限速 {max_mbps:.1f}Mbps，"
+                       f"月度配额 {quota_bytes / 1e9:.1f}GB（已用 {total_bytes / 1e9:.2f}GB）")
 
     async def heartbeat():
         """回连 aBGP 主节点控制口：hello + 心跳 + 统计；断线自动重试。"""
         while not stop.is_set():
             writer = None
             try:
+                conn_kw = {}
+                if client_ssl is not None:
+                    conn_kw = {"ssl": client_ssl, "server_hostname": master_host}
                 reader, writer = await asyncio.wait_for(
-                    asyncio.open_connection(master_host, master_port), 5)
+                    asyncio.open_connection(master_host, master_port, **conn_kw), 5)
                 hello = {"type": "hello", "name": info["name"], "host": host,
                          "dead_ports": dead_ports, "share": info["share"],
                          "token": token}
@@ -214,6 +325,7 @@ async def replica_main(cfg: dict, name: str):
                 log(info["name"], f"已注册到主节点 {addr_str(master_host, master_port)}")
                 while not stop.is_set():
                     await asyncio.sleep(5)
+                    save_usage()
                     payload = {"type": "stats", "name": info["name"], **stats}
                     writer.write((json.dumps(payload) + "\n").encode())
                     await writer.drain()
@@ -225,7 +337,7 @@ async def replica_main(cfg: dict, name: str):
                                 stats["share"] = float(msg.get("share", stats["share"]))
                     except asyncio.TimeoutError:
                         pass
-            except (OSError, asyncio.TimeoutError, ConnectionError):
+            except (OSError, asyncio.TimeoutError, ConnectionError, ssl.SSLError):
                 pass
             finally:
                 if writer is not None:
@@ -241,6 +353,7 @@ async def replica_main(cfg: dict, name: str):
             pass
     await stop.wait()
     hb.cancel()
+    save_usage()
     for srv in servers:
         srv.close()
         try:
@@ -265,6 +378,9 @@ async def master_main(cfg: dict, config_path: str):
             "name": item["name"], "host": item["host"], "pending_share": item["share"],
             "dead_ports": list(item["dead_ports"]), "last_seen": 0.0,
             "conns": 0, "bytes": 0, "share": item["share"], "proc": None, "rr": 0, "cw": 0.0,
+            "max_mbps": float(item.get("max_mbps") or cfg.get("max_mbps") or 80),
+            "quota_gb": float(item.get("quota_gb") or cfg.get("quota_gb") or 100),
+            "used_bytes": 0, "quota_exhausted": False,
         }
     target_host, target_port = parse_addr(cfg["target"], "127.0.0.1", 18310)
     entry_port = int(cfg["entry_port"])
@@ -287,7 +403,7 @@ async def master_main(cfg: dict, config_path: str):
                         for r in replicas.values())
         eligible = []
         for item in replicas.values():
-            if item["share"] <= 0:
+            if item["share"] <= 0 or item.get("quota_exhausted"):
                 continue
             fresh = bool(item["last_seen"]) and (now - item["last_seen"] < 15)
             if require_fresh:
@@ -376,6 +492,8 @@ async def master_main(cfg: dict, config_path: str):
                     item["last_seen"] = time.time()
                     item["conns"] = int(msg.get("conns", 0))
                     item["bytes"] = int(msg.get("bytes", 0))
+                    item["used_bytes"] = int(msg.get("used_bytes", 0))
+                    item["quota_exhausted"] = bool(msg.get("quota_exhausted"))
         finally:
             await close_writer(writer)
 
@@ -492,6 +610,10 @@ async def master_main(cfg: dict, config_path: str):
                             n: {"share": r["share"], "online": bool(
                                 r["last_seen"] and now - r["last_seen"] < 15),
                                 "conns": r["conns"], "bytes": r["bytes"],
+                                "used_bytes": r.get("used_bytes", 0),
+                                "quota_exhausted": bool(r.get("quota_exhausted")),
+                                "quota_gb": r.get("quota_gb", 0),
+                                "max_mbps": r.get("max_mbps", 0),
                                 "dead_ports": r["dead_ports"]}
                             for n, r in replicas.items()
                         },
@@ -517,12 +639,27 @@ async def master_main(cfg: dict, config_path: str):
                     pass
             except (OSError, AttributeError) as e:
                 log("master", f"全站清洗决策口 {guard_sock} 监听失败：{e}")
+    tls_ca = str(cfg.get("tls_ca") or "").strip()
+    tls_cert = str(cfg.get("tls_cert") or "").strip()
+    tls_key = str(cfg.get("tls_key") or "").strip()
+    control_ssl = None
+    if tls_ca and tls_cert and tls_key:
+        try:
+            control_ssl = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            control_ssl.minimum_version = ssl.TLSVersion.TLSv1_2
+            control_ssl.load_cert_chain(tls_cert, tls_key)
+            control_ssl.load_verify_locations(cafile=tls_ca)
+            control_ssl.verify_mode = ssl.CERT_REQUIRED
+        except (OSError, ssl.SSLError, ValueError) as e:
+            sys.exit(f"主节点 TLS 证书加载失败：{e}")
     try:
         servers.append(await asyncio.start_server(handle_entry, listen_addr, entry_port, limit=65536))
-        servers.append(await asyncio.start_server(handle_control, control_bind, control_port, limit=65536))
+        servers.append(await asyncio.start_server(handle_control, control_bind, control_port,
+                                                  limit=65536, ssl=control_ssl))
     except OSError as e:
         sys.exit(f"主节点监听失败：{e}")
-    log("master", f"aBGP 主节点启动：入口 {addr_str(listen_addr, entry_port)} → "
+    log("master", f"aBGP 主节点启动（控制口 {'mTLS' if control_ssl else '明文'}）："
+                  f"入口 {addr_str(listen_addr, entry_port)} → "
                   f"目标 {addr_str(target_host, target_port)}，控制口 {addr_str(control_bind, control_port)}，"
                   f"全站决策口 {guard_sock or '关闭'}，从节点 {', '.join(replicas)}")
     spawn_task = asyncio.create_task(spawn_replicas())

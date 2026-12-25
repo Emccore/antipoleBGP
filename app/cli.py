@@ -867,6 +867,8 @@ antipoleBGP 出口调度管理系统 V3.20 管理命令
   清洗集群（四从一主：aBGP 主节点 + S1..S4 HeZong 清洗进程）
     antipole scrub show                查看拓扑与实时清洗计数
     antipole scrub check               校验配置（份额、死端口冲突）
+    antipole scrub add-node <名称> <主机> [--share N] [--ports P1,P2] [--remote root@主机]
+                                       一键添加从节点并签发 mTLS 证书（可自动 SSH 部署）
     antipole scrub status|start|stop|restart   服务生命周期
 
   命名网段（多业务 IP 分段）
@@ -924,6 +926,10 @@ async def cmd_scrub(cfg, args):
     """四从一主清洗集群：状态、配置校验与 systemd 生命周期。"""
     action = getattr(args, "action", "status")
     script = BASE / "tools" / "scrub-cluster.py"
+    if action == "add-node":
+        from . import scrub_admin
+        rc = scrub_admin.add_node(Path(_cfg_path()), cfg, args)
+        sys.exit(rc)
     if action == "check":
         r = subprocess.run([sys.executable, str(script), "--config", cfg.get("_path", _cfg_path()),
                             "--check"])
@@ -934,7 +940,10 @@ async def cmd_scrub(cfg, args):
         print(f"  入口 {sc.get('listen_addr')}:{sc.get('entry_port')} → 目标 {sc.get('target')}"
               f"   控制口 {sc.get('control_port')}")
         print(f"  阈值 {sc.get('threshold_cps')} conn/s（窗口 {sc.get('window_s')}s）"
-              f"   最大引流比例 {sc.get('max_diversion')}%")
+              f"   最大引流比例 {sc.get('max_diversion')}%"
+              f"   单机限速 {sc.get('max_mbps')}Mbps / 月配额 {sc.get('quota_gb')}GB")
+        print(f"  mTLS：{'已启用' if (sc.get('tls_ca') and sc.get('tls_cert') and sc.get('tls_key')) else '未启用'}"
+              f"   广告地址 {sc.get('advertise_host') or '(未设置)'}")
         for r in sc.get("replicas", []):
             print(f"  {r.get('name')}: host={r.get('host')} share={r.get('share')}%"
                   f" dead_ports={','.join(str(p) for p in r.get('dead_ports', []))}")
@@ -946,9 +955,15 @@ async def cmd_scrub(cfg, args):
                 print(f"  运行状态：正常 {c.get('normal_conns', 0)} 连接 / "
                       f"清洗 {c.get('diverted_conns', 0)} 连接")
                 for name, item in st.get("replicas", {}).items():
-                    print(f"    {name}: {'在线' if item.get('online') else '离线'}"
+                    used_gb = float(item.get("used_bytes") or 0) / 1e9
+                    quota = float(item.get("quota_gb") or 0)
+                    state_txt = "在线" if item.get("online") else "离线"
+                    if item.get("quota_exhausted"):
+                        state_txt = "配额用尽"
+                    print(f"    {name}: {state_txt}"
                           f" 份额 {item.get('share')}% 连接 {item.get('conns')}"
-                          f" 清洗 {item.get('bytes')}B")
+                          f" 清洗 {item.get('bytes')}B 限速 {item.get('max_mbps')}Mbps"
+                          f" 本月 {used_gb:.2f}/{quota:.0f}GB")
             except (OSError, ValueError):
                 pass
         return
@@ -1101,6 +1116,13 @@ def build_parser() -> argparse.ArgumentParser:
     scrub_sub = scrub_p.add_subparsers(dest="action", required=True)
     for action in ("status", "start", "stop", "restart", "show", "check"):
         scrub_sub.add_parser(action)
+    node = scrub_sub.add_parser("add-node", help="一键添加清洗从节点并签发证书")
+    node.add_argument("name")
+    node.add_argument("host")
+    node.add_argument("--share", type=int, default=0)
+    node.add_argument("--ports", default="")
+    node.add_argument("--remote", default="")
+    node.add_argument("--ssh-port", type=int, default=22)
     return parser
 
 
@@ -1141,7 +1163,8 @@ _SUBROUTES = {
              "renew": cmd_cert_renew, "reload": cmd_cert_reload,
              "check": cmd_cert_check},
     "scrub": {"status": cmd_scrub, "start": cmd_scrub, "stop": cmd_scrub,
-              "restart": cmd_scrub, "show": cmd_scrub, "check": cmd_scrub},
+              "restart": cmd_scrub, "show": cmd_scrub, "check": cmd_scrub,
+              "add-node": cmd_scrub},
 }
 
 

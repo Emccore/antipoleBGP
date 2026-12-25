@@ -131,6 +131,7 @@ DEFAULTS = {
         "enabled": False,
         "listen_addr": "127.0.0.1",
         "control_bind": "",            # 控制口绑定地址（留空 = listen_addr；远程从节点填 "::"）
+        "advertise_host": "",          # 主节点对外地址（供 add-node 写入从节点配置）
         "master_host": "",             # 从节点回连地址（留空 = listen_addr）
         "control_token": "",           # 从节点注册令牌
         "guard_sock": "",              # 全站引流决策 Unix socket（启用全站保护时配置）
@@ -141,6 +142,12 @@ DEFAULTS = {
         "global_threshold_cps": 300,   # 全部映射站点合计每秒新建连接阈值
         "window_s": 5,                 # 攻击判定滑动窗口（秒）
         "max_diversion": 80,           # 攻击期引流到死端口的最大比例（%）
+        "max_mbps": 80,                # 单个从节点最高清洗速率（Mbps）
+        "quota_gb": 100,               # 单个从节点每月引流流量上限（GB）
+        "usage_file": "",              # 从节点用量持久化文件
+        "tls_ca": "",                  # 清洗集群 mTLS CA 证书
+        "tls_cert": "",                # 本节点 mTLS 证书
+        "tls_key": "",                 # 本节点 mTLS 私钥
         "state_file": "/run/antipole-scrub.json",
         "replicas": [
             {"name": "S1", "host": "127.0.0.1", "bind_host": "", "share": 25, "dead_ports": [19101, 19102]},
