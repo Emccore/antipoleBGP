@@ -1,0 +1,20 @@
+[Unit]
+Description=antipoleBGP scrub cluster (aBGP master + S1..S4 HeZong replicas)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=root
+WorkingDirectory=/root/antipole
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/usr/bin/python3 /root/antipole/tools/scrub-cluster.py --config /etc/antipole/config.yaml --role master
+Restart=always
+RestartSec=5
+MemoryMax=256M
+LimitNOFILE=65536
+# 限制单机清洗负载，避免清洗逻辑拖垮 aBGP 正常转发
+CPUQuota=80%
+
+[Install]
+WantedBy=multi-user.target

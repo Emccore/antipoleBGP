@@ -10,6 +10,7 @@
 """
 import argparse
 import asyncio
+import json
 import os
 import shutil
 import subprocess
@@ -863,6 +864,11 @@ antipoleBGP 出口调度管理系统 V3.20 管理命令
     antipole tunnel toggle <用户>      启用 / 禁用
     antipole tunnel del <用户>         删除隧道用户
 
+  清洗集群（四从一主：aBGP 主节点 + S1..S4 HeZong 清洗进程）
+    antipole scrub show                查看拓扑与实时清洗计数
+    antipole scrub check               校验配置（份额、死端口冲突）
+    antipole scrub status|start|stop|restart   服务生命周期
+
   命名网段（多业务 IP 分段）
     antipole range list                网段列表与用量
     antipole range add <名称> <前缀>   新增网段
@@ -912,6 +918,55 @@ async def cmd_dns(cfg, args):
         return 1
     r = subprocess.run([exe] + (args.rest or []))
     sys.exit(r.returncode)
+
+
+async def cmd_scrub(cfg, args):
+    """四从一主清洗集群：状态、配置校验与 systemd 生命周期。"""
+    action = getattr(args, "action", "status")
+    script = BASE / "tools" / "scrub-cluster.py"
+    if action == "check":
+        r = subprocess.run([sys.executable, str(script), "--config", cfg.get("_path", _cfg_path()),
+                            "--check"])
+        sys.exit(r.returncode)
+    if action == "show":
+        sc = cfg.get("scrub", {})
+        print(f"清洗集群：{'启用' if sc.get('enabled') else '未启用'}")
+        print(f"  入口 {sc.get('listen_addr')}:{sc.get('entry_port')} → 目标 {sc.get('target')}"
+              f"   控制口 {sc.get('control_port')}")
+        print(f"  阈值 {sc.get('threshold_cps')} conn/s（窗口 {sc.get('window_s')}s）"
+              f"   最大引流比例 {sc.get('max_diversion')}%")
+        for r in sc.get("replicas", []):
+            print(f"  {r.get('name')}: host={r.get('host')} share={r.get('share')}%"
+                  f" dead_ports={','.join(str(p) for p in r.get('dead_ports', []))}")
+        path = Path(str(sc.get("state_file") or ""))
+        if path.is_file():
+            try:
+                st = json.loads(path.read_text(encoding="utf-8"))
+                c = st.get("counters", {})
+                print(f"  运行状态：正常 {c.get('normal_conns', 0)} 连接 / "
+                      f"清洗 {c.get('diverted_conns', 0)} 连接")
+                for name, item in st.get("replicas", {}).items():
+                    print(f"    {name}: {'在线' if item.get('online') else '离线'}"
+                          f" 份额 {item.get('share')}% 连接 {item.get('conns')}"
+                          f" 清洗 {item.get('bytes')}B")
+            except (OSError, ValueError):
+                pass
+        return
+    if shutil.which("systemctl") is None:
+        print("当前环境无 systemd，可前台运行：python3 tools/scrub-cluster.py --role master")
+        return
+    if action in ("start", "stop", "restart"):
+        r = subprocess.run(["systemctl", action, "antipole-scrub"])
+        if r.returncode == 0:
+            print(f"antipole-scrub: {action} 完成")
+            if action in ("start", "restart"):
+                print("提示：若尚未安装单元，先复制 deploy/antipole-scrub.service 到 /etc/systemd/system/")
+        else:
+            print("systemctl 操作失败（检查是否已安装 antipole-scrub.service）")
+        return
+    if action == "status":
+        subprocess.run(["systemctl", "--no-pager", "status", "antipole-scrub"])
+        return
 
 
 async def cmd_help(cfg, args):
@@ -1041,6 +1096,11 @@ def build_parser() -> argparse.ArgumentParser:
     node = cert_sub.add_parser("reload")
     node.add_argument("--silent", action="store_true")
     cert_sub.add_parser("check")
+
+    scrub_p = sub.add_parser("scrub", help="四从一主清洗集群管理")
+    scrub_sub = scrub_p.add_subparsers(dest="action", required=True)
+    for action in ("status", "start", "stop", "restart", "show", "check"):
+        scrub_sub.add_parser(action)
     return parser
 
 
@@ -1080,6 +1140,8 @@ _SUBROUTES = {
     "cert": {"issue": cmd_cert_issue, "list": cmd_cert_list,
              "renew": cmd_cert_renew, "reload": cmd_cert_reload,
              "check": cmd_cert_check},
+    "scrub": {"status": cmd_scrub, "start": cmd_scrub, "stop": cmd_scrub,
+              "restart": cmd_scrub, "show": cmd_scrub, "check": cmd_scrub},
 }
 
 

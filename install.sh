@@ -293,6 +293,21 @@ network:
 tunnel:
   enabled: false
   port: 18281
+scrub:
+  enabled: false
+  listen_addr: "127.0.0.1"
+  entry_port: 18300
+  control_port: 18301
+  target: "127.0.0.1:18310"
+  threshold_cps: 30
+  window_s: 5
+  max_diversion: 80
+  state_file: /run/antipole-scrub.json
+  replicas:
+    - {name: S1, host: "127.0.0.1", share: 25, dead_ports: [19101, 19102]}
+    - {name: S2, host: "127.0.0.1", share: 25, dead_ports: [19103, 19104]}
+    - {name: S3, host: "127.0.0.1", share: 25, dead_ports: [19105, 19106]}
+    - {name: S4, host: "127.0.0.1", share: 25, dead_ports: [19107, 19108]}
 rotation:
   min_interval: 1800
   max_interval: 7200
@@ -404,6 +419,29 @@ Restart=always
 RestartSec=5
 MemoryMax=400M
 LimitNOFILE=1048576
+
+[Install]
+WantedBy=multi-user.target
+EOF
+        # 四从一主清洗集群单元（默认不启用；配置 scrub.enabled=true 后
+        # 执行 systemctl enable --now antipole-scrub 才会运行）
+        cat > /etc/systemd/system/antipole-scrub.service <<EOF
+[Unit]
+Description=antipoleBGP scrub cluster (aBGP master + S1..S4 HeZong replicas)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=root
+WorkingDirectory=$APP_DIR
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/usr/bin/python3 $APP_DIR/tools/scrub-cluster.py --config $CONF_DIR/config.yaml --role master
+Restart=always
+RestartSec=5
+MemoryMax=256M
+LimitNOFILE=65536
+CPUQuota=80%
 
 [Install]
 WantedBy=multi-user.target

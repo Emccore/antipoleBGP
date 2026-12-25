@@ -9,6 +9,8 @@ tools/antipole-relay/dist/
 tools/antipole-relay/bin/
 dist/*.exe
 dist/*.msi
+dist/*.wixpdb
+dist/*.sha256
 
 # 线上真实配置与备份（含管理令牌、公网地址，严禁提交）
 config.yaml
@@ -28,4 +30,5 @@ backups/
 # 日志与临时诊断脚本
 *.log
 _*.py
+!app/__init__.py
 deploy/local*

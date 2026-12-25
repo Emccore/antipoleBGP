@@ -125,6 +125,25 @@ DEFAULTS = {
         "min_port": 1,
         "deny_ports": [53, 179, 18281, 18282],   # 敏感/自身端口默认禁止映射
     },
+    # 四从一主清洗集群（S1..S4 每台一个 HeZong 清洗进程 + aBGP 主节点调度）。
+    # 默认关闭；启用后由 antipole-scrub.service 运行 tools/scrub-cluster.py。
+    "scrub": {
+        "enabled": False,
+        "listen_addr": "127.0.0.1",
+        "entry_port": 18300,           # aBGP 主节点清洗入口
+        "control_port": 18301,         # 从节点回连主节点的控制口
+        "target": "127.0.0.1:18310",   # 清洗后正常流量转发目标
+        "threshold_cps": 30,           # 入口每秒新建连接超过该值判定为攻击
+        "window_s": 5,                 # 攻击判定滑动窗口（秒）
+        "max_diversion": 80,           # 攻击期引流到死端口的最大比例（%）
+        "state_file": "/run/antipole-scrub.json",
+        "replicas": [
+            {"name": "S1", "host": "127.0.0.1", "share": 25, "dead_ports": [19101, 19102]},
+            {"name": "S2", "host": "127.0.0.1", "share": 25, "dead_ports": [19103, 19104]},
+            {"name": "S3", "host": "127.0.0.1", "share": 25, "dead_ports": [19105, 19106]},
+            {"name": "S4", "host": "127.0.0.1", "share": 25, "dead_ports": [19107, 19108]},
+        ],
+    },
     # 地址与账户绑定：分配的 /128 永久不变，默认不做轮换。
     # 仅在明确需要"出口调度"时才把 enabled 打开；隧道用户的地址是端口映射与证书的锚点，
     # 任何情况下都不参与轮换。

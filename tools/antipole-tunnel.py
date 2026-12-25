@@ -26,6 +26,7 @@ import asyncio
 import base64
 import configparser
 import os
+import random
 import signal
 import socket
 import ssl
@@ -295,6 +296,8 @@ class TunnelClient:
         self._tasks = set()
         self._stopping = False
         self._last_recv = time.monotonic()         # 最近一次收到服务端数据（含 PONG）
+        self._ping_sent = []                       # 在途 PING 的发送时刻（FIFO 配对 PONG 算 RTT）
+        self.rtt_ms = None                         # 最近一次应用层 PING/PONG 往返延迟
         self._pipes = 0                            # 直连通道计数（用于日志限流）
         self._pipe_errs = 0                        # 直连通道异常收尾计数（日志限流）
         self.sni = effective_sni(opt)              # 生效 SNI（默认启用 TLS 包裹）
@@ -459,6 +462,10 @@ class TunnelClient:
                 line = (first + rest).decode(errors="replace").strip()
                 if line.startswith("R "):
                     await self._on_direct(line)
+                elif line.startswith("PONG"):
+                    if self._ping_sent:
+                        sent = self._ping_sent.pop(0)
+                        self.rtt_ms = max(0.0, (time.monotonic() - sent) * 1000)
                 else:
                     self._feed_cert_line(line)
             else:
@@ -733,12 +740,18 @@ class TunnelClient:
         while not self._stopping:
             await asyncio.sleep(self.opt.ping)
             # 假活检测：链路被中间设备静默丢弃时，写 PING 往往仍“成功”，
-            # 且无法收到 PONG；两个周期内无任何下行即判定断开并重连
-            if time.monotonic() - self._last_recv > self.opt.ping * 2 + 5:
+            # 且无法收到 PONG。这里把容忍窗放宽到 4 个心跳周期 + 10 秒，
+            # 避免丢包/短时拥塞把正常链路误判为断开（Ping 误伤）；真实断线
+            # 仍会在窗口耗尽后触发重连。延迟与可达性统一走应用层 PING/PONG，
+            # 不使用容易被限速或过滤的 ICMP，避免探测本身造成误伤。
+            if time.monotonic() - self._last_recv > self.opt.ping * 4 + 10:
                 print("保活无响应，判定链路已失效，断开重连")
                 self.writer.close()
                 return
             try:
+                self._ping_sent.append(time.monotonic())
+                if len(self._ping_sent) > 8:
+                    del self._ping_sent[:-8]
                 self.writer.write(b"PING\n")
                 await self.writer.drain()
             except (ConnectionError, OSError):
@@ -749,9 +762,11 @@ class TunnelClient:
             await asyncio.sleep(self.opt.stats)
             up, down = self.stats.rates()
             active = sum(1 for conn in self.local.values() if conn)
+            rtt = f"  RTT {self.rtt_ms:.0f}ms" if self.rtt_ms is not None else ""
             print(f"[状态] 映射 {len(self.remote)} 个  活跃连接 {active}  "
                   f"上行 {human_rate(up)}  下行 {human_rate(down)}  "
-                  f"累计 ↑{human_bytes(self.stats.up)} ↓{human_bytes(self.stats.down)}  "
+                  f"累计 ↑{human_bytes(self.stats.up)} ↓{human_bytes(self.stats.down)}"
+                  f"{rtt}  "
                   f"SLA {self.sla_percent():.2f}%（断线 {self.sla.disconnects} 次）")
 
     # ---------- 关闭 ----------
@@ -889,15 +904,18 @@ async def run(opt):
             await client.close()
         if opt.once:
             return
+        # 攻击清洗：异常收尾已由 client.close() 清空本地半开连接与缓冲；
+        # 重连等待加入随机抖动，避免链路抖动或对端 RST 攻击时所有客户端
+        # 同一时刻重连形成二次拥塞（同时降低误伤概率）。
         if fast_left:
-            wait = (1, 2, 3)[FAST_RETRIES - fast_left]
+            wait = (1, 2, 3)[FAST_RETRIES - fast_left] + random.uniform(0, 0.4)
             fast_left -= 1
-            print(f"{wait} 秒后快速重连（{FAST_RETRIES - fast_left}/{FAST_RETRIES}）…"
+            print(f"{wait:.1f} 秒后快速重连（{FAST_RETRIES - fast_left}/{FAST_RETRIES}）…"
                   f"SLA {client.sla_percent():.2f}%")
         else:
-            wait = base
+            wait = base + random.uniform(0, 0.8)
             base = min(base * 2, 30)
-            print(f"{wait} 秒后重连…（Ctrl+C 退出）SLA {client.sla_percent():.2f}%"
+            print(f"{wait:.1f} 秒后重连…（Ctrl+C 退出）SLA {client.sla_percent():.2f}%"
                   f"（断线 {client.sla.disconnects} 次）")
         await asyncio.sleep(wait)
 

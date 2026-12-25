@@ -402,9 +402,15 @@ SYN，表现为连接一直超时。由于每个用户独占自己的 /128、彼
 ### 7.4 客户端部署（用户主机）
 
 客户端为单文件脚本，**Windows / Linux / macOS 通用，仅需 Python 3.8+，无第三方依赖**。
-Windows 另提供 PyQt5 图形客户端（`dist\antipole-tunnel.exe`，从 Releases 下载或本机打包）：橘白天蓝磨砂主题，
+Windows 另提供 PyQt5 图形客户端（`dist\antipole-tunnel.exe`，从 Releases 下载或本机打包）及 MSI 安装包
+（`dist\antipole-tunnel.msi`，WiX 构建，安装到 `%LOCALAPPDATA%\Programs\antipoleBGP`，自动创建开始菜单与桌面快捷方式，
+无需管理员权限）：橘白天蓝磨砂主题，
 包含登录、登录中、主页面、DNS 与证书、端口映射、接入网络、设置、运行状态与清洗拓扑界面；填接入地址与 UserID 后
 连接即显示公网地址与实时速率，默认映射 22 80 443 8080 8443，53 等敏感端口默认关闭；关闭窗口最小化到托盘继续转发。
+接入网络页内置**地区限制三路判断**（出口 IP 国别、WebRTC/STUN 公网 IP、浏览器 `.cn` Cookie 与系统区域），
+其中两项及以上判定为中国大陆时隐藏 Vless 地址并展示 TOS 提示文案（「您的国家/地区不支持此项服务…」）
+与申诉提示；可点「重新检测地区」复核。延迟与可达性使用应用层 PING/PONG（非 ICMP），
+容忍窗放宽到 4 个心跳周期 + 10 秒，避免链路短时丢包造成 Ping 误伤；重连等待带随机抖动以抑制抖动/RST 引发的重连风暴。
 Linux 用 `antipole` 命令统一管理（源文件 `tools/antipole-c`，systemd 常驻，见 7.8）。
 
 ```bash
@@ -578,9 +584,11 @@ curl -fsSL https://raw.githubusercontent.com/Emccore/antipoleBGP/main/tools/inst
 irm https://raw.githubusercontent.com/Emccore/antipoleBGP/main/tools/install-client.ps1 | iex
 ```
 
-Windows 也可以直接下载单文件客户端：<https://github.com/Emccore/antipoleBGP/releases/latest/download/antipole-tunnel.exe>
-（同名 `.sha256` 一并提供，安装脚本会自动比对）。打 tag（如 `v3.21.0`）时 GitHub Actions 自动打包新 exe 并上传到对应 Release，
-本地网络无需上传二进制；需要自定义版本时先 `pip install -r tools/requirements-client.txt`，再用 `tools/build-win-exe.bat` 在本机打包。
+Windows 也可以直接下载单文件客户端：<https://github.com/Emccore/antipoleBGP/releases/latest/download/antipole-tunnel.exe>，
+或使用 MSI 安装包：<https://github.com/Emccore/antipoleBGP/releases/latest/download/antipole-tunnel.msi>
+（两者均提供同名 `.sha256`，安装脚本会自动比对）。打 tag（如 `v3.23.0`）时 GitHub Actions 自动打包 exe 与 MSI 并上传到对应 Release，
+本地网络无需上传二进制；需要自定义版本时先 `pip install -r tools/requirements-client.txt`，再用 `tools/build-win-exe.bat` 在本机打包 exe，
+随后用 `powershell -ExecutionPolicy Bypass -File tools\build-msi.ps1`（需 .NET SDK 8+，脚本自动安装 WiX 5）生成 MSI。
 
 装完会打印常用命令（状态 / 日志 / 停止 / 申请证书 / 卸载）。
 
@@ -706,6 +714,23 @@ abuse:
 
 滥用事件可通过 `antipole abuse` 查看，或经 `GET /api/abuse` 获取。
 
+#### 四从一主清洗集群
+
+服务端可启用四从一主清洗集群（默认关闭，`scrub.enabled: true` 后安装 `deploy/antipole-scrub.service`
+并 `systemctl enable --now antipole-scrub`）：
+
+* **主节点（aBGP）**：`tools/scrub-cluster.py --role master`，拉起并守护 S1..S4 四个独立从进程；
+  监听 `entry_port`（默认 18300）按滑动窗口统计每秒新建连接速率，超过 `threshold_cps` 判定为攻击，
+  按份额（`share` 自动归一化为 100%）加权轮询引流到从节点死端口；不超过 `max_diversion` 上限，
+  从节点异常或回退时仍转发到 `target`，避免误伤正常流量；控制口 `control_port`（18301）接收注册/心跳/统计。
+* **从节点（S1..S4，HeZong 清洗进程）**：每台一个独立进程，监听各自 `dead_ports`（默认 19101–19108）
+  接收攻击流量并丢弃，只做最小计数，回连主节点上报；份额与死端口可在 `scrub.replicas` 配置。
+* 运维：`antipole scrub show`（拓扑与实时计数）、`antipole scrub check`（份额/死端口冲突校验）、
+  `antipole scrub status|start|stop|restart`。
+* 客户端侧攻击清洗与 Ping 误伤处理：异常断线由客户端清空半开连接与缓冲，重连等待加入随机抖动；
+  延迟与可达性改用应用层 PING/PONG（`RTT` 随状态输出），容忍窗放宽到 4 个心跳周期 + 10 秒，
+  不依赖易被限速/过滤的 ICMP Ping，链路短时丢包不再误判断线。
+
 ### 10.3 地址独立性
 
 广播前缀内的地址若无业务占用，不应被路由至本机。系统在 nftables 中维护已分配地址集合，于 `prerouting` 早期放行集合内地址，并对前缀内其余地址执行丢弃：
@@ -739,7 +764,7 @@ chain guard {
 | 水位背压           | 对端写不动时由 transport 水位回调暂停来源读取（`pause_reading`），无队列堆积、内存有界 |
 | 突发聚批读取         | 持续大流量时短暂停读，让内核把数据攒成大块再交付：5500 字节/次的小读攒到 46KB/次，单核上限从 ~48MB/s 提到 ~110MB/s；普通网页/SSH 速率低于阈值，不会被停读（`tunnel.bulk_pause_ms`，0=关闭） |
 | 数据面自适应攒批       | Go 中继按块大小自适应停读（基准 4ms ↔ 16ms），并把最大缓冲读满视为"仍有积压"直接续读——避免停读把大带宽时延链路的吞吐卡在上限；实测同一 200MB 转发，块均值 38KB→100KB、CPU 11.1→8.1 ms/MB；同场对比内核 splice 零拷贝但不攒批（块仅 ~3KB）反而 17.8 ms/MB，故未采用；配合 `tcp_notsent_lowat=128KB`（发送队列不在内核囤积）后真实链路实测 **5.0 ms/MB** |
-| 长连接保活与假活检测     | 应用层心跳默认 15s（保住 NAT 表项、两个周期 ~35s 即发现假活）；控制与数据连接的内核 TCP keepalive 显式设为空闲 10s/间隔 3s/3 次判死；中继两侧数据连接保活 15s；断线后先 1s/2s/3s 快速重试 3 次（闪断秒级恢复），再指数退避 30s 封顶；客户端持续输出 SLA（在线时长/运行总时长）与断线次数，目标会话可用率 ≥98% |
+| 长连接保活与假活检测     | 应用层心跳默认 15s（保住 NAT 表项，容忍窗 4 个周期 + 10s ≈ 70s 防 Ping 误伤，状态行输出真实 RTT）；控制与数据连接的内核 TCP keepalive 显式设为空闲 10s/间隔 3s/3 次判死；中继两侧数据连接保活 15s；断线后先带随机抖动的 1s/2s/3s 快速重试 3 次（闪断秒级恢复），再指数退避 30s 封顶；客户端持续输出 SLA（在线时长/运行总时长）与断线次数，目标会话可用率 ≥98% |
 | 海量连接低成本常驻      | 中继读缓冲按需升降档（空闲每方向 4KB ↔ 突发 256KB 池化），单连接常驻 ~8KB；系统 `LimitNOFILE=1048576`、`somaxconn=8192`；单用户并发上限 8192、新建速率 600/s；实测 600 条并发连接回环全通、1800 条时中继 RSS ~33MB |
 | 客户端直连快路径        | 明文直连通道用裸 socket（`recv_into`/`sendall` + 起步 64KB 复用缓冲、持续读满自适应加倍到 256KB，流量回落即缩回），省掉流包装与逐块分配；TLS 时自动退回流包装路径；GUI 关窗只最小化到后台（隧道不断），需停止请点「退出」 |
 | TLS 可选与日志清理  | 传输默认明文 TCP，TLS 包裹为可选：服务端配 `tunnel.sni/cert/key` 且客户端带 `--sni` 才启用（中继与证书共用同一张）；GUI 日志自动只留最近 500 行、连接级日志前 20 条逐条后每 100 条汇总 |
@@ -811,6 +836,7 @@ scrape_configs:
 
 | 版本   | 说明                                                                                                                                                                                                                                                                                                                                                                                 |
 | ---- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| V3.24 | 四项落地：① **四从一主清洗集群**（`tools/scrub-cluster.py` + `antipole scrub` + `deploy/antipole-scrub.service`）：aBGP 主节点守护 S1..S4 四个独立清洗进程，入口按连接速率判定攻击并按份额加权引流到从节点死端口，正常流量转发目标，支持份额归一化与回退防误伤；② **客户端地区限制三路判断与 TOS 文案**：Windows 客户端按出口 IP 国别、WebRTC/STUN 公网 IP、浏览器 `.cn` Cookie 与系统区域三路取多数判定，≥2 项命中隐藏 Vless 地址并展示 TOS 拒绝文案与申诉提示，随包内置 8818 条中国 IP 段，可点「重新检测地区」；③ **MSI 安装包**：WiX 5 工程 `tools/antipole.wxs` + `tools/build-msi.ps1`，用户级安装到 `%LOCALAPPDATA%\Programs\antipoleBGP`，自动创建开始菜单与桌面快捷方式，CI 随 Release 同步发布 MSI 与 SHA256；④ **攻击清洗与 Ping 误伤处理**：客户端断线清空半开连接与缓冲、重连退避加随机抖动，延迟改由应用层 PING/PONG RTT 输出，心跳容忍窗放宽到 4 周期 + 10s，避免 ICMP/丢包误伤；新增清洗集群集成测试并纳入 CI |
 | V3.23 | 评审整改与 Windows 客户端界面落地：① Windows 客户端改为 PyQt5 图形界面（橘白天蓝磨砂主题，含登录、登录中、主页面、DNS 与证书、端口映射、接入网络、设置、运行状态与清洗拓扑），连接、映射、证书申请续期与托盘常驻能力保留并接入实时状态；② 安全：口令改 PBKDF2-HMAC-SHA256（26 万次迭代加每用户随机盐，旧版哈希登录后自动升级），管理面默认 `127.0.0.1`、强制白名单（留空仅回环）、可选 TLS，密钥目录 700 与私钥 600 收紧；③ DNS 新增 `cn_suffix`（`.cn` 与 `.com.cn` 固定走国内 Ali/Tencent 上游）；④ 客户端统一 `antipole` 命令与 `antipole@.service` 单元，默认映射 22 80 443 8080 8443，服务端 `deny_ports` 默认 53、179、18281、18282；⑤ 工程：补 MIT LICENSE 与 `tools/requirements-client.txt`，新增 CI 工作流，锁定 aiohttp、PyYAML、PyQt5 与 PyInstaller 版本，新增口令哈希自检用例 |
 | V3.22 | DNS 系统程序化（`dns/`，antipole-dns）：把服务器上手工维护的「mosdns 分流递归 + unbound(WG dns64) + DoT 证书 + 监听」整套收敛为一个可管理程序 `dnsctl`——① 配置即代码：`dns.yaml` 单一事实来源，`render` 预览 diff / `apply` 备份后落盘并热重载，渲染器与原手工调优版逐行回归语义等价（unbound 0 差异，mosdns 仅注释/IPv6 规范化/新表路径差异），无缝接管现网；② `doctor` 全量自检（服务/端口/DoT 证书剩余天数/国内外上游拨测/端到端解析），内置零依赖裸 DNS 客户端（UDP/TCP/DoT）供 `test` 命令手动查询；③ **国内分流表 7 行 → 110,146 条**（`geosite update` 一键拉取 Loyalsoldier direct-list 并热重载，此前大量国内域名错误走国外加密上游）；④ 广告拦截 `blocklist update`（StevenBlack 表 + black_hole 插件，默认关）；⑤ `install-dns.sh` 一键安装（依赖/mosdns 二进制/程序/配置/systemd 单元/自检）。实测：doctor 15 通过 0 异常、qq.com 走国内 12ms、mosdns RSS 27MB（11 万条表+缓存，上限 256M） |
 | V3.21 | 开源发布与一键安装：① 源码推送至 `Emccore/antipoleBGP`（配置与二进制不入库，防密钥泄漏、绕开本地上传体积限制）；② `tools/install-client.sh` ——Linux/macOS 一条命令装完即问答建连接（自动装 python3、写入 systemd 模板、开机自启，支持 `--server/--token/--map/--cert-domain` 非交互直连与 `--uninstall`）；③ `tools/install-client.ps1` ——Windows 一条命令装图形客户端：从 Release 下载、SHA256 比对、去网络标记、建桌面快捷方式、`-Uninstall` 卸载；④ `.github/workflows/build-client.yml` ——打 tag（如 `v3.21.0`）即在 GitHub 机器上打包 exe 并上传 Release 资产（含 `.sha256`），本地网络无需上传 11MB 二进制；⑤ README 增补客户端安装段与 Release 分发说明 |

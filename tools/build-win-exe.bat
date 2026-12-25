@@ -18,6 +18,7 @@ python -m PyInstaller --noconfirm --onefile --windowed ^
     --hidden-import ssl ^
     --hidden-import struct ^
     --add-data "%CD%\tools\antipole-tunnel.py;." ^
+    --add-data "%CD%\tools\china_ip_list.txt;." ^
     --distpath dist --workpath build --specpath tools ^
     tools\antipole-tunnel-gui.py || goto :err
 

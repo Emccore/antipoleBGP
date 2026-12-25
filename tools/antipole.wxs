@@ -1,0 +1,50 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package Name="antipoleBGP 隧道客户端"
+           Manufacturer="Emccore"
+           Version="3.24.0"
+           UpgradeCode="B7A1C7E2-4F63-4C1B-9C2A-6D5E8F0A1B23"
+           Scope="perUser"
+           Language="2052"
+           Codepage="936">
+    <SummaryInformation Description="antipoleBGP Windows 隧道客户端安装包" />
+    <MajorUpgrade DowngradeErrorMessage="已安装更高版本，请先在“应用和功能”中卸载后再安装。" />
+    <MediaTemplate EmbedCab="yes" />
+
+    <!-- 安装目录：%LOCALAPPDATA%\Programs\antipoleBGP（默认用户级安装，无需管理员权限） -->
+    <StandardDirectory Id="LocalAppDataFolder">
+      <Directory Id="ProgramsFolder" Name="Programs">
+        <Directory Id="INSTALLFOLDER" Name="antipoleBGP" />
+      </Directory>
+    </StandardDirectory>
+    <StandardDirectory Id="ProgramMenuFolder">
+      <Directory Id="AppShortcutFolder" Name="antipoleBGP" />
+    </StandardDirectory>
+    <StandardDirectory Id="DesktopFolder" />
+
+    <Feature Id="MainFeature" Title="antipoleBGP 隧道客户端" Level="1">
+      <ComponentRef Id="MainExe" />
+      <ComponentRef Id="StartMenuShortcut" />
+      <ComponentRef Id="DesktopShortcut" />
+    </Feature>
+  </Package>
+
+  <Fragment>
+    <Component Id="MainExe" Directory="INSTALLFOLDER" Guid="D1A4B8C2-6E35-4F70-9B12-3C5D7E9F1A01">
+      <File Id="AntipoleTunnelExe" Source="$(var.SourceDir)\antipole-tunnel.exe" KeyPath="yes" />
+    </Component>
+    <Component Id="StartMenuShortcut" Directory="AppShortcutFolder" Guid="D1A4B8C2-6E35-4F70-9B12-3C5D7E9F1A02">
+      <Shortcut Id="StartMenuLink" Name="antipoleBGP 隧道客户端"
+                Description="antipoleBGP Windows 隧道客户端"
+                Target="[INSTALLFOLDER]antipole-tunnel.exe" WorkingDirectory="INSTALLFOLDER" />
+      <RemoveFolder Id="RemoveAppShortcutFolder" On="uninstall" />
+      <RegistryValue Root="HKCU" Key="Software\Emccore\antipole-tunnel" Name="StartMenu" Type="integer" Value="1" KeyPath="yes" />
+    </Component>
+    <Component Id="DesktopShortcut" Directory="DesktopFolder" Guid="D1A4B8C2-6E35-4F70-9B12-3C5D7E9F1A03">
+      <Shortcut Id="DesktopLink" Name="antipoleBGP 隧道客户端"
+                Description="antipoleBGP Windows 隧道客户端"
+                Target="[INSTALLFOLDER]antipole-tunnel.exe" WorkingDirectory="INSTALLFOLDER" />
+      <RegistryValue Root="HKCU" Key="Software\Emccore\antipole-tunnel" Name="Desktop" Type="integer" Value="1" KeyPath="yes" />
+    </Component>
+  </Fragment>
+</Wix>

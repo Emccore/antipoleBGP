@@ -49,6 +49,23 @@ tunnel:
   min_port: 1
   deny_ports: [53, 179, 18281, 18282]   # 敏感端口与隧道自身端口禁止映射
 
+# 四从一主清洗集群：主节点（aBGP）调度 + S1..S4 四个独立清洗进程（死端口丢弃）
+scrub:
+  enabled: false                 # 启用后 systemctl enable --now antipole-scrub
+  listen_addr: "127.0.0.1"
+  entry_port: 18300              # 入口：超过阈值的攻击连接引流到从节点死端口
+  control_port: 18301            # 从节点注册/心跳/统计回连端口
+  target: "127.0.0.1:18310"      # 清洗后正常流量转发目标
+  threshold_cps: 30              # 每秒新建连接速率阈值
+  window_s: 5                    # 判定窗口（秒）
+  max_diversion: 80              # 攻击期引流比例上限（%），其余回退正常转发防误伤
+  state_file: /run/antipole-scrub.json
+  replicas:
+    - {name: S1, host: "127.0.0.1", share: 25, dead_ports: [19101, 19102]}
+    - {name: S2, host: "127.0.0.1", share: 25, dead_ports: [19103, 19104]}
+    - {name: S3, host: "127.0.0.1", share: 25, dead_ports: [19105, 19106]}
+    - {name: S4, host: "127.0.0.1", share: 25, dead_ports: [19107, 19108]}
+
 rotation:
   enabled: false
   min_interval: 1800

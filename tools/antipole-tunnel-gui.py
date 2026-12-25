@@ -18,13 +18,20 @@ antipoleBGP 隧道客户端（Windows 图形界面版，PyQt5）。
 """
 import asyncio
 import importlib.util
+import ipaddress
 import json
 import os
 import queue
 import re
+import shutil
+import socket
+import sqlite3
+import struct
 import sys
+import tempfile
 import threading
 import time
+import urllib.request
 from pathlib import Path
 
 APP = "antipole 客户端"
@@ -43,7 +50,7 @@ DEFAULT_CFG = {
     "lang": "ZH-CN",
     "remember": True,
 }
-__version__ = "1.2"
+__version__ = "1.3"
 
 
 def base_dir() -> Path:
@@ -66,6 +73,197 @@ def load_client():
             spec.loader.exec_module(module)
             return module
     raise FileNotFoundError("未找到 antipole-tunnel.py（请与图形客户端放在同一目录）")
+
+
+# ---------------- 地区限制三路判断（IP 国别 / WebRTC / 浏览器与 DNS 信号） ----------------
+
+_CN_NETS = None
+_CN_V6_PREFIXES = ("240e:", "2409:", "2408:", "240a:", "2402:", "2403:", "240b:")
+
+
+def _load_cn_networks():
+    """加载随包分发的中国 IPv4 段（tools/china_ip_list.txt，ipdeny cn.zone）。"""
+    global _CN_NETS
+    if _CN_NETS is not None:
+        return _CN_NETS
+    nets = []
+    bases = [base_dir()]
+    if getattr(sys, "_MEIPASS", None):
+        bases.insert(0, Path(sys._MEIPASS))
+    for base in bases:
+        path = base / "china_ip_list.txt"
+        if not path.is_file():
+            continue
+        try:
+            for line in path.read_text(encoding="utf-8", errors="ignore").splitlines():
+                line = line.strip()
+                if not line or line.startswith("#"):
+                    continue
+                try:
+                    nets.append(ipaddress.ip_network(line, strict=False))
+                except ValueError:
+                    continue
+            if nets:
+                break
+        except OSError:
+            continue
+    _CN_NETS = nets
+    return nets
+
+
+def _is_cn_ip(ip: str) -> bool:
+    if not ip:
+        return False
+    try:
+        addr = ipaddress.ip_address(ip.split("%")[0])
+    except ValueError:
+        return False
+    if isinstance(addr, ipaddress.IPv6Address):
+        if addr.ipv4_mapped:
+            addr = addr.ipv4_mapped
+        else:
+            return str(addr).lower().startswith(_CN_V6_PREFIXES)
+    for net in _load_cn_networks():
+        if addr in net:
+            return True
+    return False
+
+
+def _stun_public_ip():
+    """向国内可用的 STUN 服务探测本机 WebRTC 公网 IP（UDP 绑定请求）。"""
+    servers = (("stun.miwifi.com", 3478), ("stun.qq.com", 3478),
+               ("stun.chat.bilibili.com", 3478), ("stun.l.google.com", 19302))
+    tid_header = struct.pack("!I", 0x2112A442)
+    for host, port in servers:
+        sock = None
+        try:
+            infos = socket.getaddrinfo(host, port, 0, socket.SOCK_DGRAM)
+            if not infos:
+                continue
+            family, socktype, proto, _canon, sockaddr = infos[0]
+            sock = socket.socket(family, socktype, proto)
+            sock.settimeout(1.6)
+            tid = os.urandom(12)
+            request = struct.pack("!HHI", 0x0001, 0, 0x2112A442) + tid
+            sock.sendto(request, sockaddr)
+            data, _ = sock.recvfrom(1024)
+            pos = 20
+            while pos + 4 <= len(data):
+                atype, alen = struct.unpack("!HH", data[pos:pos + 4])
+                value = data[pos + 4:pos + 4 + alen]
+                if atype == 0x0020 and alen >= 8:      # XOR-MAPPED-ADDRESS
+                    fam = value[1]
+                    xport = struct.unpack("!H", value[2:4])[0] ^ 0x2112
+                    if fam == 1:
+                        raw = bytes(b ^ t for b, t in zip(value[4:8], tid_header))
+                        return socket.inet_ntop(socket.AF_INET, raw), xport
+                    raw = bytes(b ^ t for b, t in zip(value[4:20], tid_header + tid))
+                    return socket.inet_ntop(socket.AF_INET6, raw), xport
+                if atype == 0x0001 and alen >= 8:      # MAPPED-ADDRESS
+                    fam = value[1]
+                    mport = struct.unpack("!H", value[2:4])[0]
+                    raw = value[4:8] if fam == 1 else value[4:20]
+                    return socket.inet_ntop(socket.AF_INET if fam == 1 else socket.AF_INET6, raw), mport
+                pos += 4 + alen + ((4 - alen % 4) % 4)
+        except OSError:
+            continue
+        finally:
+            if sock is not None:
+                sock.close()
+    return None, 0
+
+
+def _browser_cn_cookie() -> bool:
+    """读取本机浏览器是否存在 .cn 站点 Cookie（Chrome/Edge/Firefox）。"""
+    roots = []
+    local = os.environ.get("LOCALAPPDATA", "")
+    appdata = os.environ.get("APPDATA", "")
+    for base in (Path(local) / "Google/Chrome/User Data",
+                 Path(local) / "Microsoft/Edge/User Data"):
+        if base.is_dir():
+            for prof in base.iterdir():
+                for sub in ("Network/Cookies", "Cookies"):
+                    cand = prof / sub
+                    if cand.is_file():
+                        roots.append(("chromium", cand))
+    for db in (Path(appdata) / "Mozilla/Firefox/Profiles").glob("*/cookies.sqlite") \
+            if appdata else []:
+        roots.append(("firefox", db))
+    for kind, path in roots[:8]:
+        tmp = None
+        try:
+            tmp = Path(tempfile.mkdtemp(prefix="antipole-ck_")) / "cookies.db"
+            shutil.copy2(path, tmp)
+            conn = sqlite3.connect(str(tmp))
+            if kind == "chromium":
+                row = conn.execute(
+                    "select host_key from cookies where host_key like '%.cn' limit 1").fetchone()
+            else:
+                row = conn.execute(
+                    "select host from moz_cookies where host like '%.cn' limit 1").fetchone()
+            conn.close()
+            if row:
+                return True
+        except Exception:
+            continue
+        finally:
+            if tmp is not None:
+                shutil.rmtree(tmp.parent, ignore_errors=True)
+    return False
+
+
+def _probe_ip_country():
+    """经 HTTP 获取本机出口 IP 的国别（失败返回 None）。"""
+    apis = (
+        ("http://ip-api.com/json/?fields=countryCode,query", "json"),
+        ("https://whois.pconline.com.cn/ipJson.jsp?json=true", "pconline"),
+    )
+    for url, kind in apis:
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": "antipole-client"})
+            raw = urllib.request.urlopen(req, timeout=3.5).read()
+            text = raw.decode("gbk" if kind == "pconline" else "utf-8", errors="ignore")
+            if kind == "json":
+                data = json.loads(text)
+                return data.get("query", ""), (data.get("countryCode", "").upper() == "CN")
+            m = re.search(r'"ip"\s*:\s*"([^"]+)"', text)
+            pro = re.search(r'"pro"\s*:\s*"([^"]*)"', text)
+            ip = m.group(1) if m else ""
+            return ip, (bool(pro and pro.group(1)) or "中国" in text)
+        except Exception:
+            continue
+    return "", None
+
+
+def detect_region() -> dict:
+    """三路判断：IP 国别、WebRTC 出口、浏览器 Cookie 与系统区域。"""
+    signals = {}
+    ip_value, ip_cn = _probe_ip_country()
+    signals["ip"] = {"cn": bool(ip_cn), "known": ip_cn is not None,
+                     "detail": f"{ip_value or '未知'}（{'中国' if ip_cn else '非中国' if ip_cn is False else '未知'}）"}
+    wip, _wport = _stun_public_ip()
+    if wip:
+        wcn = _is_cn_ip(wip)
+        signals["webrtc"] = {"cn": wcn, "known": True,
+                             "detail": f"{wip}（{'中国' if wcn else '非中国'}）"}
+    else:
+        signals["webrtc"] = {"cn": False, "known": False, "detail": "STUN 探测失败"}
+    tz_name = time.tzname[0] if time.tzname else ""
+    try:
+        import locale
+        loc = (locale.getdefaultlocale()[0] or "")
+    except Exception:
+        loc = ""
+    loc_cn = ("中国" in tz_name or "China" in tz_name
+              or loc.lower().startswith("zh") or os.environ.get("LANG", "").lower().startswith("zh"))
+    cookie = _browser_cn_cookie()
+    dns_cn = bool(loc_cn or cookie)
+    signals["dns"] = {"cn": dns_cn, "known": True,
+                      "detail": f"浏览器 .cn Cookie {'命中' if cookie else '未命中'}，系统区域 {'中国' if loc_cn else '其他'}"}
+    votes = sum(1 for v in signals.values() if v["cn"])
+    known = sum(1 for v in signals.values() if v["known"])
+    restricted = votes >= 2
+    return {"restricted": restricted, "votes": votes, "known": known, "signals": signals}
 
 
 class Options:
@@ -558,6 +756,9 @@ class MainWindow(QWidget):
         self._cur_nav = "home"
         self._bg_net = None
         self._net_mgr = QNetworkAccessManager(self)
+        self._region = {"restricted": False, "votes": 0, "known": 0, "signals": {}}
+        self._region_done = False
+        self._region_applied = False
 
         self.cfg_path = base_dir() / "antipole-tunnel-gui.json"
         self.cfg = dict(DEFAULT_CFG)
@@ -613,6 +814,16 @@ class MainWindow(QWidget):
         self._refresh_all()
         self.show_login()
         self._tick_clock()
+        threading.Thread(target=self._detect_region_bg, daemon=True).start()
+
+    def _detect_region_bg(self):
+        try:
+            result = detect_region()
+        except Exception as e:                     # noqa: BLE001
+            result = {"restricted": False, "votes": 0, "known": 0,
+                      "signals": {}, "error": str(e)}
+        self._region = result
+        self._region_done = True
 
     # ---------------- 配置 ----------------
     def _load_cfg(self):
@@ -731,6 +942,9 @@ class MainWindow(QWidget):
     def _tick_clock(self):
         if hasattr(self, "lbl_time"):
             self.lbl_time.setText(time.strftime("%H:%M"))
+        if self._region_done and not self._region_applied:
+            self._region_applied = True
+            self._refresh_access()
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
@@ -1367,15 +1581,20 @@ class MainWindow(QWidget):
     # ---------------- 接入网络 ----------------
     def _build_access(self):
         w, lay, head = self._page_shell("接入网络", "关键信息免点击直接可见")
-        self.access_pill = _label("未连接", "pillWarn")
+        self.access_pill = _label("地区检测中", "pill")
         head.addWidget(self.access_pill)
+        btn_recheck = QPushButton("重新检测地区")
+        btn_recheck.setObjectName("ghost")
+        btn_recheck.setCursor(Qt.PointingHandCursor)
+        btn_recheck.clicked.connect(self._recheck_region)
+        head.addWidget(btn_recheck)
         card = QFrame()
         card.setObjectName("glassCard")
         cv = QVBoxLayout(card)
         cv.setContentsMargins(20, 18, 20, 18)
         cv.setSpacing(10)
 
-        def add_row(label_text, value_text="", copy_value=None, masked=False):
+        def add_row(label_text, value_text="", copy_value=None):
             row = QFrame()
             row.setObjectName("rowCard")
             rl = QHBoxLayout(row)
@@ -1393,26 +1612,73 @@ class MainWindow(QWidget):
                 btn.clicked.connect(lambda checked=False: self._copy(copy_value(), "已复制"))
                 rl.addWidget(btn)
             cv.addWidget(row)
-            return val
+            return row, val
 
-        self.lbl_acc_server = add_row("接入地址", self.cfg.get("server", "-"),
-                                      lambda: self.cfg.get("server", ""))
-        self.lbl_acc_ip = add_row("公网地址（静态 /128）", "-",
-                                  lambda: self.lbl_acc_ip.text())
-        self.lbl_acc_token = add_row("UserID（隧道令牌）", self._mask(str(self.cfg.get("token", ""))),
-                                     lambda: str(self.cfg.get("token", "")))
-        self.lbl_acc_maps = add_row("端口映射", "", None)
+        _r, self.lbl_acc_server = add_row("接入地址", self.cfg.get("server", "-"),
+                                          lambda: self.cfg.get("server", ""))
+        _r, self.lbl_acc_ip = add_row("公网地址（静态 /128）", "-",
+                                      lambda: self.lbl_acc_ip.text())
+        _r, self.lbl_acc_token = add_row("UserID（隧道令牌）", self._mask(str(self.cfg.get("token", ""))),
+                                         lambda: str(self.cfg.get("token", "")))
+        _r, self.lbl_acc_maps = add_row("端口映射", "", None)
+        self.acc_vless_row, self.lbl_acc_vless = add_row(
+            "您的 Vless 地址", str(self.cfg.get("vless", "") or "未配置（本地配置可填写 vless 字段）"),
+            lambda: str(self.cfg.get("vless", "")))
         lay.addWidget(card)
-        lay.addWidget(_label("接入信息会随连接状态实时刷新；UserID 与映射端口保存在本地配置文件中",
+
+        warn = QFrame()
+        warn.setObjectName("warnCard")
+        wl = QVBoxLayout(warn)
+        wl.setContentsMargins(18, 14, 18, 14)
+        wl.setSpacing(6)
+        wl.addWidget(_label("!  您的所在地不允许该项服务？", "warnTitle"))
+        body = _label(
+            "“您的国家/地区不支持此项服务，因此，我们拒绝为您启用它！"
+            "请不要尝试通过代理等方式取得权限，否则您将违反 TOS，我们将直接删除您的帐号。”",
+            "warnBody", wrap=True)
+        wl.addWidget(body)
+        self.lbl_region_basis = _label("地区判断依据：检测中", "warnNote", wrap=True)
+        wl.addWidget(self.lbl_region_basis)
+        wl.addWidget(_label("如认为判断有误，可联系支持申诉复核", "warnNote", wrap=True))
+        self.acc_warn_frame = warn
+        warn.hide()
+        lay.addWidget(warn)
+        lay.addWidget(_label("接入信息会随连接状态实时刷新；UserID、映射端口与 Vless 地址保存在本地配置文件中",
                              "hintText"))
         lay.addStretch(1)
         return w
+
+    def _recheck_region(self):
+        self._region_done = False
+        self._region_applied = False
+        self.access_pill.setText("地区检测中")
+        self.access_pill.setObjectName("pill")
+        self.access_pill.style().unpolish(self.access_pill)
+        self.access_pill.style().polish(self.access_pill)
+        threading.Thread(target=self._detect_region_bg, daemon=True).start()
 
     def _refresh_access(self):
         self.lbl_acc_server.setText(self.cfg.get("server", "-") or "-")
         self.lbl_acc_ip.setText(self._ip6 if self._connected else "-")
         self.lbl_acc_token.setText(self._mask(str(self.cfg.get("token", ""))))
         self.lbl_acc_maps.setText(f"{len(self._map_items())} 条（" + "、".join(self._map_items()) + "）")
+        vless = str(self.cfg.get("vless", "") or "")
+        self.lbl_acc_vless.setText(vless or "未配置（本地配置可填写 vless 字段）")
+        region = self._region or {}
+        restricted = bool(region.get("restricted"))
+        if self._region_done:
+            self.access_pill.setText("地区受限" if restricted else "地区正常")
+            self.access_pill.setObjectName("pillWarn" if restricted else "pill")
+            self.access_pill.style().unpolish(self.access_pill)
+            self.access_pill.style().polish(self.access_pill)
+            self.acc_vless_row.setVisible(not restricted)
+            self.acc_warn_frame.setVisible(restricted)
+            sig = region.get("signals", {})
+            parts = []
+            for key, name in (("ip", "IP 国别"), ("webrtc", "WebRTC"), ("dns", "DNS 与浏览器")):
+                item = sig.get(key, {})
+                parts.append(f"{name}：{item.get('detail', '未检测')}")
+            self.lbl_region_basis.setText("地区判断依据（三路取多数）：" + "；".join(parts))
 
     # ---------------- 设置 ----------------
     def _build_settings(self):
@@ -1690,8 +1956,7 @@ class MainWindow(QWidget):
     def _refresh_connection_ui(self):
         connected = self._connected
         pill_text = "已连接" if connected else "未连接"
-        for pill in (getattr(self, "home_pill", None), getattr(self, "status_pill", None),
-                     getattr(self, "access_pill", None)):
+        for pill in (getattr(self, "home_pill", None), getattr(self, "status_pill", None)):
             if pill is not None:
                 pill.setText(pill_text)
                 pill.setObjectName("pill" if connected else "pillWarn")
@@ -1825,7 +2090,7 @@ class MainWindow(QWidget):
 
     def _parse_status(self, line):
         m = re.search(r"映射 (\d+) 个\s+活跃连接 (\d+)\s+上行 (\S+)\s+下行 (\S+)\s+"
-                      r"累计 ↑(\S+) ↓(\S+)\s+SLA ([\d.]+)%", line)
+                      r"累计 ↑(\S+) ↓(\S+)(?:\s+RTT (\S+))?\s+SLA ([\d.]+)%", line)
         if not m:
             return
         self._stats = {
@@ -1833,7 +2098,8 @@ class MainWindow(QWidget):
             "up": m.group(3),
             "down": m.group(4),
             "total": f"↑{m.group(5)}  ↓{m.group(6)}",
-            "sla": m.group(7) + "%",
+            "rtt": m.group(7) or "",
+            "sla": m.group(8) + "%",
             "rate": f"↑ {m.group(3)}  ↓ {m.group(4)}",
         }
 
@@ -1841,7 +2107,8 @@ class MainWindow(QWidget):
         s = self._stats
         if hasattr(self, "lbl_home_rate"):
             self.lbl_home_rate.setText(s.get("rate", "↑ -  ↓ -"))
-            self.lbl_home_ratesub.setText("每 10 秒刷新")
+            rtt = s.get("rtt", "")
+            self.lbl_home_ratesub.setText("每 10 秒刷新" + (f" · RTT {rtt}" if rtt else ""))
             self.lbl_home_active.setText(s.get("active", "-"))
             self.lbl_home_activesub.setText(f"端口映射：{len(self._map_items())} 个")
             self.lbl_home_total.setText(s.get("total", "-"))
@@ -1902,5 +2169,9 @@ if __name__ == "__main__":
         print(f"  客户端模块 : {module.__file__}")
         print(f"  配置目录   : {base_dir()}")
         print(f"  映射解析   : {module.parse_map('8080')} / {module.parse_map('127.0.0.1:9000')}")
+        nets = _load_cn_networks()
+        print(f"  地区判断   : 中国 IP 段 {len(nets)} 条，"
+              f"1.0.1.1={'中国' if _is_cn_ip('1.0.1.1') else '非中国'}，"
+              f"8.8.8.8={'中国' if _is_cn_ip('8.8.8.8') else '非中国'}")
         sys.exit(0)
     sys.exit(run_gui())

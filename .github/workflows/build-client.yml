@@ -27,12 +27,18 @@ jobs:
       - name: Build exe
         run: cmd /c tools\build-win-exe.bat
 
+      - name: Build MSI
+        shell: pwsh
+        run: ./tools/build-msi.ps1
+
       - name: Checksum
         shell: pwsh
         run: |
           $h = (Get-FileHash dist\antipole-tunnel.exe -Algorithm SHA256).Hash.ToLower()
           "$h  antipole-tunnel.exe" | Out-File -Encoding ascii dist\antipole-tunnel.exe.sha256
-          "SHA256 $h"
+          $m = (Get-FileHash dist\antipole-tunnel.msi -Algorithm SHA256).Hash.ToLower()
+          "$m  antipole-tunnel.msi" | Out-File -Encoding ascii dist\antipole-tunnel.msi.sha256
+          "SHA256 exe=$h msi=$m"
 
       - name: Publish to Release
         shell: pwsh
@@ -41,11 +47,13 @@ jobs:
         run: |
           $tag = "${{ github.ref_name }}"
           if ($tag -notmatch '^v') { $tag = "v3.23.0" }   # 手动触发时挂到当前版本
+          $assets = @("dist/antipole-tunnel.exe", "dist/antipole-tunnel.exe.sha256",
+                      "dist/antipole-tunnel.msi", "dist/antipole-tunnel.msi.sha256")
           gh release view $tag *> $null
           if ($LASTEXITCODE -ne 0) {
-            gh release create $tag dist/antipole-tunnel.exe dist/antipole-tunnel.exe.sha256 `
-              --title "$tag Windows client" --notes "antipoleBGP Windows 单文件客户端"
+            gh release create $tag @assets `
+              --title "$tag Windows client" --notes "antipoleBGP Windows 客户端（exe + MSI 安装包）"
           } else {
-            gh release upload $tag dist/antipole-tunnel.exe dist/antipole-tunnel.exe.sha256 --clobber
+            gh release upload $tag @assets --clobber
           }
           if ($LASTEXITCODE -ne 0) { throw "upload failed" }
