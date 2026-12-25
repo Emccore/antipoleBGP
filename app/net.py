@@ -416,6 +416,7 @@ async def ensure_tunnel_addr() -> str:
 
 _FW_TABLE = "antipole-fw"
 _FW_SET = "dynamic_ports"
+_FW_PAIR_SET = "dynamic_pairs"   # (目标 IPv6, 端口) 组合集合：按用户地址精确放行映射端口
 _fw_backend = None            # None 未探测 / True 用 ufw / False 用 nft 集合
 
 
@@ -441,22 +442,46 @@ async def _fw_nft_ready():
               check=False)
     await cmd("nft", "add", "set", "inet", _FW_TABLE, _FW_SET,
               "{ type inet_service ; }", check=False)
+    # 用户映射端口按 (目标地址, 端口) 精确放行；旧版本遗留的全局端口规则不删除，
+    # 但新映射一律不再写入全局集合，避免一个用户的映射暴露主机同端口服务。
+    await cmd("nft", "add", "set", "inet", _FW_TABLE, _FW_PAIR_SET,
+              "{ type ipv6_addr . inet_service ; }", check=False)
     rules = await cmd("nft", "list", "chain", "inet", _FW_TABLE, "input",
                       check=False)
     if f"@{_FW_SET}" not in rules:
         await cmd("nft", "add", "rule", "inet", _FW_TABLE, "input",
                   f"tcp dport @{_FW_SET} accept", check=False)
+    if f"@{_FW_PAIR_SET}" not in rules:
+        await cmd("nft", "add", "rule", "inet", _FW_TABLE, "input",
+                  f"ip6 daddr . tcp dport @{_FW_PAIR_SET} accept", check=False)
     return True
 
 
-async def fw_open(port: int):
-    """放行一个入站 TCP 端口（重复调用幂等）。
+async def fw_open(port: int, addr: str = ""):
+    """放行入站 TCP 端口：addr 为空时全局放行主机服务端口；指定 addr 时仅放行该用户 /128。
 
     防火墙异常不应影响映射建立，因此内部吞掉错误并打印提示。
     """
     try:
         port = int(port)
         if not 0 < port < 65536:
+            return
+        addr = str(addr or "").strip()
+        if addr:
+            try:
+                ip6 = ipaddress.IPv6Address(addr)
+            except ValueError:
+                print(f"[net] 拒绝非法放行地址：{addr[:60]}")
+                return
+            addr = str(ip6)
+            if await _fw_use_ufw():
+                await cmd("ufw", "allow", "proto", "tcp", "from", "any",
+                          "to", addr, "port", str(port), check=False)
+                return
+            if not await _fw_nft_ready():
+                return
+            await cmd("nft", "add", "element", "inet", _FW_TABLE, _FW_PAIR_SET,
+                      f"{{ {addr} . {port} }}", check=False)
             return
         if await _fw_use_ufw():
             await cmd("ufw", "allow", f"{port}/tcp", check=False)
@@ -469,11 +494,27 @@ async def fw_open(port: int):
         print(f"[net] 端口 {port} 放行失败: {e}")
 
 
-async def fw_close(port: int):
-    """撤销端口放行（该端口已无任何监听时调用）。"""
+async def fw_close(port: int, addr: str = ""):
+    """撤销端口放行：指定 addr 时只撤销该用户地址的精确规则。"""
     try:
         port = int(port)
         if not 0 < port < 65536:
+            return
+        addr = str(addr or "").strip()
+        if addr:
+            try:
+                ip6 = ipaddress.IPv6Address(addr)
+            except ValueError:
+                return
+            addr = str(ip6)
+            if await _fw_use_ufw():
+                await cmd("ufw", "delete", "allow", "proto", "tcp", "from", "any",
+                          "to", addr, "port", str(port), check=False)
+                return
+            if not await _fw_nft_ready():
+                return
+            await cmd("nft", "delete", "element", "inet", _FW_TABLE, _FW_PAIR_SET,
+                      f"{{ {addr} . {port} }}", check=False)
             return
         if await _fw_use_ufw():
             await cmd("ufw", "delete", "allow", f"{port}/tcp", check=False)
@@ -484,6 +525,41 @@ async def fw_close(port: int):
                   f"{{ {port} }}", check=False)
     except Exception as e:
         print(f"[net] 端口 {port} 撤销放行失败: {e}")
+
+
+# ---------- 代理出口私网封禁（内核第二道防线） ----------
+# Xray 路由层已对每用户下发 blackhole 规则；这里再限制用户隧道来源地址访问
+# 回环/私网/链路本地/组播目的地，防止代理配置被误改或旁路时访问主机内部服务。
+
+_EGRESS_TABLE = "antipole-egress"
+
+
+def _tunnel_prefix() -> str:
+    tr = (_n().get("tunnel_range") or "").strip()
+    if tr:
+        return tr
+    return str((_n().get("ranges") or {}).get(CFG["tunnel"].get("range", "tunnel"), "") or "")
+
+
+async def egress_guard_init():
+    """启用内核对隧道来源流量的私网/回环目的地封禁（幂等）。"""
+    if not have_bin("nft"):
+        return False
+    prefix = _tunnel_prefix()
+    if not prefix:
+        return False
+    dests = "{ ::/128, ::1/128, fc00::/7, fe80::/10, ff00::/8 }"
+    await cmd("nft", "delete", "table", "inet", _EGRESS_TABLE, check=False)
+    await cmd("nft", "add", "table", "inet", _EGRESS_TABLE)
+    await cmd("nft", "add", "chain", "inet", _EGRESS_TABLE, "output_guard",
+              "{ type filter hook output priority 0 ; policy accept ; }")
+    await cmd("nft", "add", "chain", "inet", _EGRESS_TABLE, "forward_guard",
+              "{ type filter hook forward priority 0 ; policy accept ; }")
+    for chain in ("output_guard", "forward_guard"):
+        await cmd("nft", "add", "rule", "inet", _EGRESS_TABLE, chain,
+                  "ip6", "saddr", prefix, "ip6", "daddr", dests, "drop", check=False)
+    print(f"[net] 出口私网封禁已启用：来源 {prefix} → 回环/私网/链路本地/组播丢弃")
+    return True
 
 
 # ---------- WARP ----------

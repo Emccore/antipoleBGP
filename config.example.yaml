@@ -6,6 +6,7 @@ server:
   admin_token: "change-me"       # 部署后必须改成随机串（管理 API 认证用）
   view_token: ""
   admin_allow: ["127.0.0.1", "::1"]  # 来源白名单（支持单个 IP 或 CIDR），留空仅回环可用
+  trust_proxy_from: []           # 可信反代 CIDR（仅这些来源的 X-Forwarded-For 被采信）
   tls_cert: ""                   # 可选：管理面 HTTPS 证书路径（与 tls_key 同时配置生效）
   tls_key: ""
   register_enabled: false
@@ -34,11 +35,15 @@ tunnel:
   port: 18281
   range: "tunnel"
   bind: ""
-  sni: ""
-  cert: ""
+  sni: ""                        # 证书/SAN 与客户端默认使用的域名（如 abgp.2008828.xyz）
+  cert: ""                       # 留空则在 tls_dir 自动生成自签名证书
   key: ""
-  max_conns_per_user: 0          # 0 = 不限
-  conn_rate_per_user: 0          # 0 = 不限
+  tls_required: true             # 默认强制 TLS；仅在受控兼容场景才设 false
+  tls_dir: /etc/antipole/tunnel-tls
+  max_conns_per_user: 512        # 单用户并发上限（0 = 不限，不推荐）
+  conn_rate_per_user: 300        # 单用户新建连接速率（个/秒，0 = 不限）
+  max_maps_per_user: 32          # 单用户同时映射端口上限
+  max_total_maps: 4096           # 全站同时映射端口上限
   frame_max: 1048576
   bulk_pause_ms: 4
   relay_bin: bin/antipole-relay

@@ -28,6 +28,8 @@ I/O 以大块搬运为主，尽量避免每字节的额外开销。
 import asyncio
 import base64
 import errno as errno_mod
+import hashlib
+import ipaddress
 import json
 import os
 import re
@@ -65,8 +67,11 @@ class AbuseGuard:
 
     def __init__(self, cfg: dict):
         abuse = cfg["abuse"]
-        self.conn_rate = int(cfg["tunnel"].get("conn_rate_per_user", 120))
-        self.conn_max = int(cfg["tunnel"].get("max_conns_per_user", 256))
+        self.conn_rate = int(cfg["tunnel"].get("conn_rate_per_user", 300))
+        self.conn_max = int(cfg["tunnel"].get("max_conns_per_user", 512))
+        if not self.conn_rate or not self.conn_max:
+            print("[security] 警告：隧道连接防护项被配置为 0（无限制），"
+                  "建议恢复 max_conns_per_user=512、conn_rate_per_user=300")
         self.protect_mbps = int(abuse.get("protect_mbps", 1))
         self.protect_s = int(abuse.get("protect_s", 600))
         # 控制面爆破防护：按来源 IP 统计失败与新建连接
@@ -125,9 +130,23 @@ class AbuseGuard:
     # 以下三个方法只做纯字典读写、无 await，均在事件循环线程内执行，
     # 因此天然串行、无需加锁。
 
-    def ip_banned(self, ip: str) -> int:
-        """来源封禁剩余秒数，0 表示未封禁。"""
-        left = self._ip_ban.get(ip, 0.0) - time.monotonic()
+    @staticmethod
+    def _fail_key(ip: str, ident: str = "") -> str:
+        """认证失败封禁键：来源 IP + 令牌摘要，避免同一 NAT 下不同用户互相封禁。"""
+        return f"{ip}|{(ident or '-')[:16]}"
+
+    def ip_banned(self, ip: str, ident: str = "") -> int:
+        """来源封禁剩余秒数，0 表示未封禁。ident 为空时检查该 IP 的所有封禁键。"""
+        now = time.monotonic()
+        if ident:
+            key = self._fail_key(ip, ident)
+            left = self._ip_ban.get(key, 0.0) - now
+            return int(left) + 1 if left > 0 else 0
+        left = 0.0
+        prefix = f"{ip}|"
+        for key, until in self._ip_ban.items():
+            if key.startswith(prefix):
+                left = max(left, until - now)
         return int(left) + 1 if left > 0 else 0
 
     def note_conn_ip(self, ip: str) -> bool:
@@ -142,19 +161,26 @@ class AbuseGuard:
         slot[1] += 1
         return slot[1] <= self.conn_burst
 
-    def note_fail(self, ip: str) -> bool:
-        """登记一次握手/令牌失败；窗口内达到阈值即封禁，返回是否刚被封禁。"""
+    def note_fail(self, ip: str, ident: str = "") -> bool:
+        """登记一次握手/令牌失败；窗口内达到阈值即封禁（按 IP+令牌标识），返回是否刚被封禁。"""
         now = time.monotonic()
-        slot = self._ip_fail.get(ip)
+        key = self._fail_key(ip, ident)
+        slot = self._ip_fail.get(key)
         if slot is None or now - slot[0] >= self.auth_window_s:
-            self._ip_fail[ip] = [now, 1]
+            self._ip_fail[key] = [now, 1]
             return False
         slot[1] += 1
         if slot[1] < self.auth_fails:
             return False
-        self._ip_fail.pop(ip, None)
-        self._ip_ban[ip] = now + self.auth_ban_s
+        self._ip_fail.pop(key, None)
+        self._ip_ban[key] = now + self.auth_ban_s
         return True
+
+    def note_ok(self, ip: str, ident: str = ""):
+        """合法令牌认证成功：清理该 IP+令牌标识的失败计数与封禁（防止定向锁死）。"""
+        key = self._fail_key(ip, ident)
+        self._ip_fail.pop(key, None)
+        self._ip_ban.pop(key, None)
 
     # ---- 熔断 ----
 
@@ -212,10 +238,10 @@ class AbuseGuard:
             pass
 
     def banned_sources(self) -> dict:
-        """当前被封禁的控制面来源（管理接口展示用）。"""
+        """当前被封禁的控制面来源（键为 IP|令牌摘要，管理接口展示用）。"""
         now = time.monotonic()
-        return {ip: int(until - now) + 1
-                for ip, until in self._ip_ban.items() if until > now}
+        return {key: int(until - now) + 1
+                for key, until in self._ip_ban.items() if until > now}
 
 
 GUARD = None
@@ -415,6 +441,7 @@ def build_config(users) -> dict:
     outbounds = [warp4]
     for user in users:
         outbounds.append(user_outbound(user))
+    outbounds.append({"tag": "block", "protocol": "blackhole"})
     outbounds.append({"tag": "direct", "protocol": "freedom"})
 
     rules = [{"inboundTag": ["api"], "outboundTag": "api"}]
@@ -449,15 +476,30 @@ def user_outbound(user) -> dict:
 
 
 def _rule_tags(user) -> list:
-    return [f"u{user['id']}-sen", f"u{user['id']}-v4", f"u{user['id']}-out"]
+    return [f"u{user['id']}-block", f"u{user['id']}-sen",
+            f"u{user['id']}-v4", f"u{user['id']}-out"]
+
+
+# 代理出口禁止访问的回环/私网/链路本地/保留地址（IPv4 + IPv6，含云元数据）
+BLOCKED_DEST_CIDRS = [
+    "0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8",
+    "169.254.0.0/16", "172.16.0.0/12", "192.0.0.0/24",
+    "192.0.2.0/24", "192.168.0.0/16", "198.18.0.0/15",
+    "198.51.100.0/24", "203.0.113.0/24", "224.0.0.0/4", "240.0.0.0/4",
+    "::/128", "::1/128", "fc00::/7", "fe80::/10", "ff00::/8",
+    "2001:db8::/32", "fd00:ec2::254/128",
+]
 
 
 def user_rules(user, sensitive: list) -> list:
-    """用户分流规则：敏感域名走自有出口 → IPv4 借道 WARP → 其余走自有出口。
+    """用户分流规则：先封禁私网/回环目的地 → 敏感域名走自有出口 →
+    IPv4 借道 WARP → 其余走自有出口。
 
     带 ruleTag，便于通过 Xray API 动态删除（增删用户无需重启 xray）。
     """
-    rules = []
+    rules = [{"ruleTag": f"u{user['id']}-block", "type": "field",
+              "user": [user["name"]], "ip": list(BLOCKED_DEST_CIDRS),
+              "outboundTag": "block"}]
     if sensitive:
         rules.append({"ruleTag": f"u{user['id']}-sen", "type": "field",
                       "user": [user["name"]], "domain": sensitive,
@@ -739,6 +781,8 @@ _listeners = {}         # (uid, port) -> PublicListener
 # 用户会被一条"看着还在"的死会话锁在门外最长 idle_timeout×2。
 _TAKEOVER_AFTER_S = 90
 _tls_ctx = None
+_tls_cert_path = ""
+_tls_key_path = ""
 _srv = None
 # 转发粒度：大块搬运可把每字节的 Python 开销摊薄一个数量级（1 核机器上收益最明显）。
 # 仅做长度上限保护，不解析、不检查内容——主机只负责转发。
@@ -856,9 +900,57 @@ class RelayLink:
         self._seq = 0
         self._waiters = {}       # id -> Future（命令回执）
         self._task = None
+        self._keeper = None
 
     async def start(self):
         self._task = _spawn_bg(self._serve())
+
+    async def stop(self):
+        """停止中继：关闭 IPC/监听、终止子进程并清理 socket。"""
+        if self.writer is not None:
+            try:
+                self.writer.close()
+            except Exception:
+                pass
+        for task in (self._task, self._keeper):
+            if task is not None and not task.done():
+                task.cancel()
+        if self._task is not None:
+            try:
+                await self._task
+            except (asyncio.CancelledError, Exception):
+                pass
+        if self.server is not None:
+            try:
+                self.server.close()
+                await self.server.wait_closed()
+            except Exception:
+                pass
+            self.server = None
+        proc = self.proc
+        self.proc = None
+        if proc is not None and proc.returncode is None:
+            try:
+                proc.terminate()
+            except Exception:
+                pass
+            try:
+                await asyncio.wait_for(proc.wait(), timeout=3.0)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+                try:
+                    await proc.wait()
+                except Exception:
+                    pass
+        try:
+            Path(self.sock_path).unlink(missing_ok=True)
+        except OSError:
+            pass
+        self.ready = False
+        self.reader = self.writer = None
 
     async def _serve(self):
         """先建本地 IPC 服务端（中继进程作为客户端重连），再拉起并守护它。"""
@@ -873,7 +965,7 @@ class RelayLink:
         except OSError as e:
             print(f"[relay] IPC 地址不可用：{e}")
             return
-        _spawn_bg(self._keep_proc())
+        self._keeper = _spawn_bg(self._keep_proc())
         print(f"[relay] 等待数据面接入 {self.sock_path}")
 
     async def _keep_proc(self):
@@ -910,11 +1002,9 @@ class RelayLink:
                         "-relay-port", str(int(_tun().get("relay_port", 18282))),
                         "-bulk-pause-ms", str(int(_tun().get("bulk_pause_ms", 4))),
                         "-relay-bind", ",".join(await tunnel_listen_addrs())]
-                # 数据面与控制面同样启用 TLS 包裹（默认加密），复用同一张证书
-                cert = (_tun().get("cert") or "").strip()
-                key = (_tun().get("key") or "").strip()
-                if cert and key:
-                    argv += ["-cert", cert, "-key", key]
+                # 数据面与控制面同样启用 TLS 包裹（默认强制），使用已装载/自动生成的证书
+                if _tls_ctx is not None and _tls_cert_path and _tls_key_path:
+                    argv += ["-cert", _tls_cert_path, "-key", _tls_key_path]
                 # 清洗引流 mTLS（主节点与从节点死端口之间全链路加密）
                 sc = (CFG.get("scrub") or {})
                 sc_ca = str(sc.get("tls_ca") or "").strip()
@@ -1473,7 +1563,7 @@ class TunnelSession:
             if mapped_ip is not None:      # 让出的 80 映射按原参数恢复
                 ok, reason = await _start_mapping(self, 80, mapped_ip)
                 if ok:
-                    await net.fw_open(80)
+                    await net.fw_open(80, addr=self.ip6)
                     self.maps[80] = 80
                     self.remotes[80] = mapped_ip
                     print(f"[tunnel] {self.name} 证书流程结束，80 映射已恢复")
@@ -1481,7 +1571,7 @@ class TunnelSession:
                     print(f"[tunnel] {self.name} 80 映射恢复失败：{reason}")
             else:
                 # 校验临时放行的端口保留：80 同时是 VLESS 入站（Reality），
-                # fw_close 会全局删除放行把代理一并打断（V3.15 教训）
+                # 仅全局放行公共 80，映射端口仍按用户地址精确放行
                 await net.fw_open(80)
 
     # ---- 映射与生命周期 ----
@@ -1493,6 +1583,13 @@ class TunnelSession:
         """
         if local_port in self.maps:
             return local_port, ""                  # 重复声明视为幂等成功
+        tun = _tun()
+        max_per = int(tun.get("max_maps_per_user", 32) or 0)
+        max_total = int(tun.get("max_total_maps", 4096) or 0)
+        if max_per and len(self.maps) >= max_per:
+            return None, f"单用户映射数量已达上限（{max_per}）"
+        if max_total and (len(_listeners) + len(_relay_maps)) >= max_total:
+            return None, f"全站映射数量已达上限（{max_total}）"
         # 先过保护闸：特权端口与主机自身占用的端口一律不开放，避免用户占用主机服务端口
         denied = await port_denied(local_port)
         if denied:
@@ -1502,7 +1599,7 @@ class TunnelSession:
         if not ok:
             core.log_abuse("tunnel_bind", self.name, f"端口 {local_port} 监听失败：{reason}")
             return None, reason
-        await net.fw_open(local_port)
+        await net.fw_open(local_port, addr=self.ip6)
         self.maps[local_port] = local_port
         self.remotes[local_port] = local_ip
         core.add_tunnel_map(self.uid, local_port, local_port, local_ip)
@@ -1510,10 +1607,19 @@ class TunnelSession:
         return local_port, ""
 
     async def restore_maps(self):
-        """重连后恢复历史映射（保留端口或已被占用的端口直接跳过）。"""
+        """重连后恢复历史映射（保留端口、超上限或已被占用的端口直接跳过）。"""
+        tun = _tun()
+        max_per = int(tun.get("max_maps_per_user", 32) or 0)
+        max_total = int(tun.get("max_total_maps", 4096) or 0)
         for record in core.list_tunnel_maps(self.uid):
             port = record["local_port"]
             local_ip = record["local_ip"] or "127.0.0.1"
+            if max_per and len(self.maps) >= max_per:
+                print(f"[tunnel] {self.name} 历史映射超过单用户上限 {max_per}，跳过 {port}")
+                continue
+            if max_total and (len(_listeners) + len(_relay_maps)) >= max_total:
+                print(f"[tunnel] 全站映射超过上限 {max_total}，跳过 {self.name}:{port}")
+                continue
             denied = await port_denied(port)
             if denied:                     # 历史上存下的映射如今撞上保留端口，直接跳过
                 print(f"[tunnel] {self.name} 跳过映射 {port}：{denied}")
@@ -1522,7 +1628,7 @@ class TunnelSession:
             if ok:
                 self.maps[port] = port
                 self.remotes[port] = local_ip
-                await net.fw_open(port)
+                await net.fw_open(port, addr=self.ip6)
             else:
                 print(f"[tunnel] {self.name} 恢复映射 {port} 失败：{reason}")
 
@@ -1766,34 +1872,41 @@ async def unlisten(uid: int, remote_port: int, session=None):
     公网却连不上）。
     """
     listener = _listeners.get((uid, remote_port))
+    addr = ""
     if listener is not None:
         if session is not None and listener.session is not session:
             return
         _listeners.pop((uid, remote_port), None)
+        addr = getattr(listener.session, "ip6", "") if listener.session else ""
         await listener.stop()
     else:
         owner = _relay_maps.get((uid, remote_port))
         if owner is None or (session is not None and owner is not session):
             return
         _relay_maps.pop((uid, remote_port), None)
+        addr = getattr(owner, "ip6", "")
         if _relay_ready():
             await _RELAY.cmd("unlisten", uid=uid, port=remote_port)
-    # 同一端口号可能被其他用户映射（各自 /128 独立），确认无人再用再撤销放行
-    still_used = any(key[1] == remote_port for key in _listeners) or \
-        any(key[1] == remote_port for key in _relay_maps)
-    if not still_used:
-        await net.fw_close(remote_port)
+    if addr:
+        # 映射端口按用户静态 /128 精确放行/撤销，不能全局放开同一端口
+        await net.fw_close(remote_port, addr=addr)
+    else:
+        still_used = any(key[1] == remote_port for key in _listeners) or \
+            any(key[1] == remote_port for key in _relay_maps)
+        if not still_used:
+            await net.fw_close(remote_port)
 
 
-async def _fail_auth(peer: str, reason: str):
-    """认证/握手失败：同源计数、必要时封禁，并加入小延迟抬高爆破成本。"""
+async def _fail_auth(peer: str, reason: str, ident: str = ""):
+    """认证/握手失败：按 (来源 IP + 令牌标识) 计数并封禁，加入小延迟抬高爆破成本。"""
     banned = False
     if GUARD is not None:
-        banned = GUARD.note_fail(peer)
+        banned = GUARD.note_fail(peer, ident)
         if banned:
-            core.log_abuse("ban", peer, f"隧道控制面连续认证失败，"
-                                        f"封禁 {GUARD.auth_ban_s}s（{reason}）")
-            print(f"[abuse] 隧道来源 {peer} 连续认证失败，已封禁 {GUARD.auth_ban_s}s")
+            key = GUARD._fail_key(peer, ident)
+            core.log_abuse("ban", key, f"隧道控制面连续认证失败，"
+                                       f"封禁 {GUARD.auth_ban_s}s（{reason}）")
+            print(f"[abuse] 隧道来源 {key} 连续认证失败，已封禁 {GUARD.auth_ban_s}s")
     await asyncio.sleep(0.2 if banned else 0.5)
 
 
@@ -1805,7 +1918,9 @@ class ControlProtocol(asyncio.Protocol):
     """
 
     __slots__ = ("session", "transport", "buf", "peer", "authed", "closed",
-                 "frame_max", "_authing", "pace_timer", "off")
+                 "frame_max", "_authing", "pace_timer", "off", "ident")
+
+    _PREAUTH_MAX = 4096
 
     def __init__(self):
         self.session = None
@@ -1818,6 +1933,7 @@ class ControlProtocol(asyncio.Protocol):
         self._authing = False
         self.pace_timer = None
         self.off = 0
+        self.ident = ""
 
     # ---- 连接生命周期 ----
 
@@ -1830,14 +1946,9 @@ class ControlProtocol(asyncio.Protocol):
             transport.set_write_buffer_limits(high=self.frame_max)
         except Exception:
             pass
-        if GUARD is not None:
-            left = GUARD.ip_banned(self.peer)
-            if left:
-                self.reject(f"banned:{left}")
-                return
-            if not GUARD.note_conn_ip(self.peer):
-                core.log_abuse("rate", self.peer, "控制连接建立过于频繁")
-                self.reject("rate")
+        if GUARD is not None and not GUARD.note_conn_ip(self.peer):
+            core.log_abuse("rate", self.peer, "控制连接建立过于频繁")
+            self.reject("rate")
 
     def connection_lost(self, exc):
         self.closed = True
@@ -1901,8 +2012,12 @@ class ControlProtocol(asyncio.Protocol):
         off = self.off
         size = len(buf)
         if not self.authed:
+            # 认证前缓冲硬上限：无论是否带换行/是否在认证异步期间，最多 4KB，防止内存耗尽
+            if size - off > self._PREAUTH_MAX or size > self._PREAUTH_MAX:
+                self.reject("protocol")
+                return False
             if self._authing:
-                self.off = off                 # 认证进行中：一律不消费，完成后一起解析
+                self.off = off                 # 认证进行中：暂停消费，且不再读取新数据
                 return True
             idx = buf.find(b"\n", off)
             if idx < 0:
@@ -1911,10 +2026,17 @@ class ControlProtocol(asyncio.Protocol):
                     return False
                 self.off = off                 # 半行：留待后续数据补齐
                 return True
+            if idx - off > 1024:
+                self.reject("protocol")
+                return False
             line = bytes(buf[off:idx]).decode(errors="replace").strip()
             self.off = idx + 1                 # 认证期间的剩余字节留在缓冲里
             if not self._authing:
                 self._authing = True
+                try:
+                    self.transport.pause_reading()   # 认证完成前暂停读取，避免预认证缓冲膨胀
+                except Exception:
+                    pass
                 _spawn_bg(self._auth(line))
             return True
 
@@ -1995,6 +2117,9 @@ class ControlProtocol(asyncio.Protocol):
             session.declaring.add(local_port)
             _spawn_bg(self._declare(local_port, local_ip))
         elif line.startswith("T "):
+            if _tls_ctx is None:
+                session.send_line("ERRT 控制连接未加密，拒绝回传证书私钥")
+                return True
             # 证书申请耗时较长，异步执行，避免阻塞控制通道上的其他命令与数据帧
             _spawn_bg(session.request_cert(line[2:].strip()))
         return True
@@ -2013,8 +2138,8 @@ class ControlProtocol(asyncio.Protocol):
     # ---- 握手 ----
 
     async def _auth(self, hello: str):
-        if not hello.startswith("HELLO "):
-            await _fail_auth(self.peer, "protocol")
+        if not hello.startswith("HELLO ") or len(hello) > 1024:
+            await _fail_auth(self.peer, "protocol", "")
             self.reject("protocol")
             return
         token = hello[6:].strip()
@@ -2023,6 +2148,7 @@ class ControlProtocol(asyncio.Protocol):
             token, _, caps = token.partition(" ")
             direct = "r1" in caps.split()
         token = token.strip()
+        self.ident = hashlib.sha256(token.encode("utf-8")).hexdigest()[:16] if token else ""
         old = _sessions.get(token)
         if old is not None:
             # 单账号单会话：旧会话失联（超时无保活）即接管；存活则拒绝新会话。
@@ -2041,9 +2167,16 @@ class ControlProtocol(asyncio.Protocol):
                 return
         user = core.get_tunnel_user_by_token(token)
         if not user or not user["user_enabled"]:
-            await _fail_auth(self.peer, "auth")
+            if GUARD is not None:
+                left = GUARD.ip_banned(self.peer, self.ident)
+                if left:
+                    self.reject(f"auth-banned:{left}")
+                    return
+            await _fail_auth(self.peer, "auth", self.ident)
             self.reject("auth")
             return
+        if GUARD is not None:
+            GUARD.note_ok(self.peer, self.ident)
         if GUARD is not None and GUARD.is_protected(user):
             self.reject("protected")
             return
@@ -2066,6 +2199,10 @@ class ControlProtocol(asyncio.Protocol):
             print(f"[tunnel] {session.name} 恢复映射出错: {e}")
         self.authed = True
         self._authing = False
+        try:
+            self.transport.resume_reading()
+        except Exception:
+            pass
         if self.buf and not self.closed:
             self.data_received(b"")        # 认证期间到达的数据继续解析
 
@@ -2091,23 +2228,111 @@ async def tunnel_listen_addrs() -> list:
     return addrs
 
 
+def _tunnel_cert_fingerprint(cert_path: str) -> str:
+    pem = Path(cert_path).read_text(encoding="utf-8")
+    der = ssl.PEM_cert_to_DER_cert(pem)
+    return hashlib.sha256(der).hexdigest()
+
+
+async def _ensure_tunnel_tls(tun: dict) -> tuple:
+    """确保隧道 TLS 证书可用：优先使用配置证书，未配置时在 tls_dir 自动生成自签名证书。"""
+    cert = str(tun.get("cert") or "").strip()
+    key = str(tun.get("key") or "").strip()
+    if cert or key:
+        if not cert or not key:
+            raise RuntimeError("tunnel.cert 与 tunnel.key 必须同时配置")
+        if not Path(cert).is_file() or not Path(key).is_file():
+            raise RuntimeError(f"配置的证书/私钥不存在：{cert} / {key}")
+        return cert, key
+    tls_dir = Path(str(tun.get("tls_dir") or "/etc/antipole/tunnel-tls"))
+    tls_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        tls_dir.chmod(0o700)
+    except OSError:
+        pass
+    cert_p = tls_dir / "cert.pem"
+    key_p = tls_dir / "key.pem"
+    if cert_p.is_file() and key_p.is_file():
+        return str(cert_p), str(key_p)
+    if not have_bin("openssl"):
+        raise RuntimeError("未安装 openssl，无法自动生成隧道 TLS 自签名证书")
+    sans = []
+    for value in (tun.get("sni"), CFG.get("server", {}).get("public_ip"),
+                  CFG.get("network", {}).get("public_ip"), net.tunnel_control_addr(),
+                  "localhost", "127.0.0.1", "::1"):
+        value = str(value or "").strip()
+        if not value:
+            continue
+        try:
+            ipaddress.ip_address(value)
+            entry = f"IP:{value}"
+        except ValueError:
+            if not re.match(r"^[A-Za-z0-9.-]{1,253}$", value):
+                continue
+            entry = f"DNS:{value}"
+        if entry not in sans:
+            sans.append(entry)
+    tmp_key = tls_dir / "key.pem.tmp"
+    tmp_cert = tls_dir / "cert.pem.tmp"
+    proc = await asyncio.create_subprocess_exec(
+        "openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
+        "-keyout", str(tmp_key), "-out", str(tmp_cert), "-days", "825",
+        "-sha256", "-subj", "/CN=antipole-tunnel",
+        "-addext", "subjectAltName=" + ",".join(sans),
+        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+    out, err = await proc.communicate()
+    if proc.returncode != 0:
+        for p in (tmp_key, tmp_cert):
+            try:
+                p.unlink()
+            except OSError:
+                pass
+        raise RuntimeError("openssl 生成自签名证书失败: " + (err or out).decode(errors="replace")[:200])
+    tmp_key.replace(key_p)
+    tmp_cert.replace(cert_p)
+    key_p.chmod(0o600)
+    cert_p.chmod(0o644)
+    return str(cert_p), str(key_p)
+
+
 async def tunnel_start():
-    """启动隧道控制监听（tunnel.enabled 时生效）。"""
-    global _tls_ctx, _srv, _RELAY
+    """启动隧道控制监听（tunnel.enabled 时生效；默认强制 TLS）。"""
+    global _tls_ctx, _tls_cert_path, _tls_key_path, _srv, _RELAY
     if not tunnel_enabled():
         print("[edge] 隧道功能未启用（tunnel.enabled=false）")
         return
     tun = _tun()
+    _tls_ctx = None
+    _tls_cert_path = ""
+    _tls_key_path = ""
     # 监听地址收敛到本机业务地址（见 tunnel_listen_addrs），不在用户 /128 上占端口
     addrs = await tunnel_listen_addrs()
-    if tun.get("sni") and tun.get("cert") and tun.get("key"):
+    tls_required = bool(tun.get("tls_required", True))
+    cert = str(tun.get("cert") or "").strip()
+    key = str(tun.get("key") or "").strip()
+    if tls_required:
+        try:
+            if not cert or not key:
+                cert, key = await _ensure_tunnel_tls(tun)
+            ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+            ctx.load_cert_chain(cert, key)
+            _tls_ctx = ctx
+            _tls_cert_path, _tls_key_path = cert, key
+        except Exception as e:
+            print(f"[edge] 隧道 TLS 证书不可用，拒绝启动明文监听：{e}")
+            return
+    elif cert and key:
         try:
             ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-            ctx.load_cert_chain(tun["cert"], tun["key"])
+            ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+            ctx.load_cert_chain(cert, key)
             _tls_ctx = ctx
+            _tls_cert_path, _tls_key_path = cert, key
         except Exception as e:
-            print(f"[edge] TLS 证书装载失败，隧道回退明文: {e}")
-            _tls_ctx = None
+            print(f"[security] 配置证书装载失败，且 tls_required=false，回退明文：{e}")
+    if _tls_ctx is None:
+        print("[security] 警告：tunnel.tls_required=false，隧道控制面/数据面以明文运行（不推荐）")
     port = int(tun.get("port", 18281))
     try:
         _srv = await asyncio.get_running_loop().create_server(
@@ -2115,7 +2340,9 @@ async def tunnel_start():
     except OSError as e:
         print(f"[edge] 隧道控制端口 {port} 监听失败: {e}")
         return
-    mode = "TLS" if _tls_ctx else "明文"
+    if _tls_ctx is not None:
+        print(f"[edge] 隧道 TLS 已强制启用，证书指纹(SHA256)={_tunnel_cert_fingerprint(_tls_cert_path)}")
+    mode = "TLS（强制）" if _tls_ctx else "明文（显式关闭）"
     await net.fw_open(port)
     # 数据面中继：编译语言进程只搬字节，控制面仍在本进程
     relay_bin = (_tun().get("relay_bin") or "").strip()
@@ -2134,17 +2361,67 @@ async def tunnel_start():
           f"单用户并发{('上限 %s' % tun.get('max_conns_per_user')) if tun.get('max_conns_per_user') else '不限'}）")
 
 
-def tunnel_stop():
-    for token in list(_sessions):
-        _spawn_bg(_sessions[token].close())
+async def tunnel_stop_async():
+    """异步完整收尾：关闭全部会话/监听/中继/后台任务，并等待资源释放。"""
+    global _srv, _RELAY, _tls_ctx, _tls_cert_path, _tls_key_path
+    sessions = list(_sessions.values())
     _sessions.clear()
-    if _srv:
-        _srv.close()
+    for session in sessions:
+        try:
+            await asyncio.wait_for(session.close(), timeout=5.0)
+        except Exception:
+            pass
+    relay = _RELAY
+    _RELAY = None
+    if relay is not None:
+        try:
+            await relay.stop()
+        except Exception:
+            pass
+    if _srv is not None:
+        srv = _srv
+        _srv = None
+        try:
+            srv.close()
+            await asyncio.wait_for(srv.wait_closed(), timeout=5.0)
+        except Exception:
+            pass
+    tasks = list(_bg_tasks)
+    for task in tasks:
+        task.cancel()
+    if tasks:
+        await asyncio.gather(*tasks, return_exceptions=True)
+    _bg_tasks.clear()
+    _tls_ctx = None
+    _tls_cert_path = ""
+    _tls_key_path = ""
+
+
+def tunnel_stop():
+    """同步兼容入口：运行中事件循环里调度异步收尾；无循环时做尽力而为清理。"""
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        loop = None
+    if loop is not None and loop.is_running():
+        return loop.create_task(tunnel_stop_async())
+    for session in list(_sessions.values()):
+        try:
+            session.closed = True
+        except Exception:
+            pass
+    _sessions.clear()
+    if _srv is not None:
+        try:
+            _srv.close()
+        except Exception:
+            pass
     if _RELAY is not None and _RELAY.proc is not None:
         try:
             _RELAY.proc.terminate()
         except Exception:
             pass
+    return None
 
 
 def tunnel_sessions():

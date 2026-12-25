@@ -442,7 +442,8 @@ class Options:
     """与命令行客户端一致的参数容器。"""
 
     def __init__(self, server, token, maps, retry=5, ping=15, stats=10,
-                 cert=None, cert_dir=".", cert_domain=None, cert_renew_days=30):
+                 cert=None, cert_dir=".", cert_domain=None, cert_renew_days=30,
+                 pin_cert_sha256=""):
         self.server = server
         self.token = token
         self.maps = maps
@@ -450,6 +451,8 @@ class Options:
         self.ping = ping
         self.stats = stats
         self.sni = ""
+        self.pin_cert_sha256 = pin_cert_sha256
+        self.no_tls = False
         self.insecure = False
         self.once = False
         self.cert = cert
@@ -2430,7 +2433,9 @@ class MainWindow(QWidget):
                            f"[cert] Requesting certificate for {domain}; the domain must point to this account's public address"))
         self._cert_worker = Worker(
             Options(server, token, [], cert=domain,
-                    cert_dir=str(base_dir() / "certs")), self.events, mode="cert")
+                    cert_dir=str(base_dir() / "certs"),
+                    pin_cert_sha256=str(self.cfg.get("pin_cert_sha256", "")).strip()),
+            self.events, mode="cert")
         self._cert_worker.start()
         self.toast(T("正在申请证书，请稍候", "Requesting certificate, please wait"))
 
@@ -2732,6 +2737,11 @@ class MainWindow(QWidget):
             T("留空则按时间自动切换白天傍晚夜晚，可填本地图片或 https 地址覆盖",
               "Leave empty to follow time of day, or enter a local image path or https URL"))
         field(T("背景图地址", "Background image"), self.ed_set_bg)
+        self.ed_set_pin = QLineEdit(self.cfg.get("pin_cert_sha256", ""))
+        self.ed_set_pin.setPlaceholderText(
+            T("自签名证书时填写服务端显示的 SHA256 指纹（可留空用系统 CA 校验）",
+              "Pin SHA256 fingerprint shown by server for self-signed cert (leave empty for CA verify)"))
+        field(T("证书指纹", "Certificate pin"), self.ed_set_pin)
 
         cv.addWidget(_label(T("偏好设置", "Preferences"), "subText"))
         lang_row = QFrame()
@@ -2814,6 +2824,7 @@ class MainWindow(QWidget):
         self.cfg["server"] = self.ed_set_account.text().strip()
         self.cfg["nick"] = self.ed_set_nick.text().strip()
         self.cfg["bg"] = self.ed_set_bg.text().strip()
+        self.cfg["pin_cert_sha256"] = self.ed_set_pin.text().strip()
         self._save_cfg()
         self.side_nick.setText(self.cfg["nick"] or T("本机用户", "Local user"))
         self.ed_server.setText(self.cfg["server"])
@@ -3086,7 +3097,8 @@ class MainWindow(QWidget):
             server, token, maps,
             cert_domain=renew_domain or None,
             cert_renew_days=renew_days,
-            cert_dir=str(base_dir() / "certs")), self.events)
+            cert_dir=str(base_dir() / "certs"),
+            pin_cert_sha256=str(self.cfg.get("pin_cert_sha256", "")).strip()), self.events)
         self._worker.start()
         return True
 

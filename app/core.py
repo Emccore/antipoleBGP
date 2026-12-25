@@ -75,6 +75,7 @@ DEFAULTS = {
         "register_enabled": False,     # 自助注册服务开关（默认关闭）
         "register_port": 18290,        # 自助注册监听端口
         "public_ip": "",               # 对外公布的接入地址（留空自动探测）
+        "trust_proxy_from": [],        # 可信反向代理 CIDR；仅来自这些地址的 X-Forwarded-For 才生效
     },
     "network": {
         "prefix": "2001:db8:abcd::/48",   # 已 BGP 广播的前缀（建议 /48，允许 /32~/64）
@@ -103,13 +104,16 @@ DEFAULTS = {
         "listen": "",
         "range": "tunnel",             # 隧道用户所属命名网段
         "bind": "",                    # 用户端口监听基址（留空 = 用户静态地址，端口 1:1）
-        "sni": "",                     # TLS 包裹时的 SNI（留空不启用 TLS）
-        "cert": "",                    # TLS 证书路径（与 sni 配合）
-        "key": "",
-        # 反滥用阈值：面向"单用户数万连接"的规模放宽（连接本身很便宜：
-        # 中继侧空闲连接仅 4KB 缓冲），异常时仍由熔断/封禁机制保护
-        "max_conns_per_user": 0,       # 单用户并发连接上限（0 = 不限）
-        "conn_rate_per_user": 0,       # 单用户新建连接速率（个/秒，0 = 不限）
+        "sni": "",                     # TLS 证书包含的域名 / 客户端默认 SNI（留空用 server.public_ip）
+        "cert": "",                    # TLS 证书路径（留空自动生成自签名证书）
+        "key": "",                     # TLS 私钥路径
+        "tls_required": True,          # 默认强制 TLS；仅在明确配置 false 时才允许明文回退
+        "tls_dir": "/etc/antipole/tunnel-tls",   # 自动生成证书的保存目录（权限 700）
+        # 反滥用阈值：默认收敛到保守值，防止单用户耗尽文件描述符/内存
+        "max_conns_per_user": 512,     # 单用户并发连接上限（0 = 不限，不推荐）
+        "conn_rate_per_user": 300,     # 单用户新建连接速率（个/秒，0 = 不限，不推荐）
+        "max_maps_per_user": 32,       # 单用户同时映射端口上限
+        "max_total_maps": 4096,        # 全站同时映射端口上限
         "frame_max": 1048576,          # 单帧载荷上限（仅长度保护，不做内容检查）
         "bulk_pause_ms": 4,            # 大流量聚批读取的停读毫秒数（0 = 关闭）
         # 数据面中继：转发字节交给编译语言进程（splice 直搬），控制面仍在本进程；
@@ -232,7 +236,18 @@ def load_config(path: str) -> dict:
     p = Path(path)
     if p.exists():
         _merge(cfg, yaml.safe_load(p.read_text(encoding="utf-8")) or {})
-    return normalize(cfg)
+    cfg = normalize(cfg)
+    tun = cfg.get("tunnel") or {}
+    if tun.get("enabled"):
+        weak = [k for k in ("max_conns_per_user", "conn_rate_per_user",
+                            "max_maps_per_user", "max_total_maps")
+                if not tun.get(k)]
+        if weak:
+            print(f"[security] 警告：tunnel 防护项配置为 0/缺失（{', '.join(weak)}），"
+                  f"建议使用默认安全值 512/300/32/4096")
+        if tun.get("tls_required") is False:
+            print("[security] 警告：tunnel.tls_required=false，隧道明文运行仅限受控兼容场景")
+    return cfg
 
 
 def normalize(cfg: dict) -> dict:
@@ -1000,6 +1015,42 @@ def internal_v4(user_id: int) -> str:
 _PBKDF2_PREFIX = "pbkdf2_sha256"
 _PBKDF2_ITER = 260000
 
+# 旧版单次 SHA-256 口令的最后可用期限；到期后仅允许 PBKDF2 新格式登录
+_LEGACY_PASSWORD_DEADLINE = 1801161600  # 2027-01-31 00:00:00 UTC
+_legacy_expired_warned = False
+
+_COMMON_PASSWORDS = {
+    "password", "password1", "password123", "12345678", "123456789", "1234567890",
+    "qwerty123", "qwertyuiop", "admin123", "admin888", "abc12345", "abc123456",
+    "1qaz2wsx", "1q2w3e4r", "iloveyou", "letmein123", "welcome123", "woaini1314",
+    "5201314", "5201314520", "a123456789", "qq123456", "aa123456", "zxcvbnm123",
+    "11111111", "00000000", "88888888", "66666666", "12341234", "12344321",
+}
+
+
+def validate_password(password: str, name: str = "") -> str:
+    """注册/改密口令策略：返回错误信息，空字符串表示通过。"""
+    if not isinstance(password, str):
+        return "密码格式不正确"
+    if len(password) < 10:
+        return "密码长度至少 10 位"
+    if len(password) > 128:
+        return "密码长度不能超过 128 位"
+    low = password.lower()
+    if low in _COMMON_PASSWORDS or any(w in low for w in ("password", "12345678", "qwerty")):
+        return "密码过于常见，请更换更复杂的口令"
+    if name and len(name) >= 3 and name.lower() in low:
+        return "密码不能包含用户名"
+    classes = sum([
+        any(c.islower() for c in password),
+        any(c.isupper() for c in password),
+        any(c.isdigit() for c in password),
+        any(not c.isalnum() for c in password),
+    ])
+    if classes < 3:
+        return "密码需包含大写字母、小写字母、数字、符号中的至少三类"
+    return ""
+
 
 def _legacy_hash_password(password: str) -> str:
     """旧版单次 SHA-256（固定前缀，无盐），仅用于验证存量口令并在登录后自动升级。"""
@@ -1015,6 +1066,7 @@ def hash_password(password: str) -> str:
 
 
 def verify_password(password: str, hashed: str) -> bool:
+    global _legacy_expired_warned
     if not hashed:
         return False
     if hashed.startswith(_PBKDF2_PREFIX + "$"):
@@ -1026,6 +1078,11 @@ def verify_password(password: str, hashed: str) -> bool:
         except (ValueError, TypeError):
             return False
         return hmac.compare_digest(calc, expected)
+    if time.time() > _LEGACY_PASSWORD_DEADLINE:
+        if not _legacy_expired_warned:
+            _legacy_expired_warned = True
+            print("[security] 旧版 SHA-256 口令哈希已过截止期限，拒绝校验，请联系管理员重置口令")
+        return False
     return hmac.compare_digest(_legacy_hash_password(password), hashed)
 
 

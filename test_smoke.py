@@ -13,6 +13,7 @@
 """
 import asyncio
 import os
+import ssl
 import struct
 import sys
 import tempfile
@@ -45,6 +46,65 @@ cfg["tunnel"]["enabled"] = True
 cfg["tunnel"]["port"] = 39481
 cfg["tunnel"]["listen"] = "127.0.0.1"   # 测试环境绑定回环
 cfg["tunnel"]["bind"] = "127.0.0.1"
+# 测试用自签名证书（CN=localhost，SAN DNS:localhost,IP:127.0.0.1；仅测试使用）
+_TEST_CERT = """-----BEGIN CERTIFICATE-----
+MIIDJTCCAg2gAwIBAgIUSfK0Aitne0vLZTeoNvEmZVCWBmowDQYJKoZIhvcNAQEL
+BQAwFDESMBAGA1UEAwwJbG9jYWxob3N0MB4XDTI2MTIyNTIzMTg0OFoXDTM2MTIy
+MjIzMTg0OFowFDESMBAGA1UEAwwJbG9jYWxob3N0MIIBIjANBgkqhkiG9w0BAQEF
+AAOCAQ8AMIIBCgKCAQEAzwjhA+IRRuF7+dOyBvlUOzjFOw9cOaHRS/Zb0zar3G5E
+GuQQqTnpBLwRuLpHpry0joPxePluxV7KY59q24bmk6ip3R7S9eruFW62HAnPQ/lD
+hiJCAfztV+v/+IKpHedDbSzVTYP9VrWyTUgPJ/+Gy+WgONaaM17om5VNhbvhCUwC
+Jqdhlmfl7JQ+nbOyFwcq9yDucU35S31ujG8VQ75t4ttLKc3cCW0MfYrLY3H3GTKu
+XLcVBL/fk0ZCr5wqTZNXw/xUvbimsdur7VUJ8FR4UFHE338khYYoDYg4oOsj9nv3
+Wvyuc2VxFWRoPHRAflFboM4I7VPQTdAASBGs/MQtlQIDAQABo28wbTAdBgNVHQ4E
+FgQUXhiMhsb71vw2ni/0/oXA9lgLyPIwHwYDVR0jBBgwFoAUXhiMhsb71vw2ni/0
+/oXA9lgLyPIwDwYDVR0TAQH/BAUwAwEB/zAaBgNVHREEEzARgglsb2NhbGhvc3SH
+BH8AAAEwDQYJKoZIhvcNAQELBQADggEBAASf6dqcnkHn/G1t5YRroIy7yFw3iCMe
+dqitQdAIw4a6149NgxTzs9P6PtYBa3WI9IBySXM0GQNVWPFrmH8tbpj9hbvannbp
+O98AqXpfkUf29pK5mOgkrhvR55kn4JRs3cS9Shw7hags2lNXiJvNBMgxo8XsAjJO
+//sS5v3CL9zaYanMqhqeKGA4YWKVRN8PtX87vzR+/92UYKw+8H5EigYRB8go1AJz
+2YzbFZfCPO8OQnzi5WcO2WYLOlIEf46BtfHsv1Yv96f1+azLHh/artaJEDwySsBC
+2dlX9t02W1FzM0eYH+XScBuhtdg7NxqHgjiK6LClD5ppObWMYjFNOaA=
+-----END CERTIFICATE-----
+"""
+_TEST_KEY = """-----BEGIN PRIVATE KEY-----
+MIIEvgIBADANBgkqhkiG9w0BAQEFAASCBKgwggSkAgEAAoIBAQDPCOED4hFG4Xv5
+07IG+VQ7OMU7D1w5odFL9lvTNqvcbkQa5BCpOekEvBG4ukemvLSOg/F4+W7FXspj
+n2rbhuaTqKndHtL16u4VbrYcCc9D+UOGIkIB/O1X6//4gqkd50NtLNVNg/1WtbJN
+SA8n/4bL5aA41pozXuiblU2Fu+EJTAImp2GWZ+XslD6ds7IXByr3IO5xTflLfW6M
+bxVDvm3i20spzdwJbQx9istjcfcZMq5ctxUEv9+TRkKvnCpNk1fD/FS9uKax26vt
+VQnwVHhQUcTffySFhigNiDig6yP2e/da/K5zZXEVZGg8dEB+UVugzgjtU9BN0ABI
+Eaz8xC2VAgMBAAECggEAEHhhW5YOz80SYs6PjsnOWfkV37FEzKTt6erLD/jSdUfP
+DTXwNAuSWQ5pI9arP+gqk7KKxu1OUvn2hIm4eNxjgthbzbvXsTlOVXrS6/9vyLWP
+b0qnEPzBGPSCZDpoyniNFFCzwLtBBTaRMmAK10tsZX4lX+rapj7k/F5FUN/1yBpq
+Dyia6FzVIvGJDkbFFjr6vrNKbMV1m1cHGgmSyrYMTIxU78YuR3j7yhSCd5oO6y1s
+FoE0KghZmXkIGszJxS+s/ygjVo5X6EFkb6tsnVI2qsBbnwDL8NKjAbAFwhP1KzRp
+iSnsTNYziSYIesUlm+cvp39M7EO8ahoh9a0ATmJt4QKBgQD+oZiVsHtAhXaWE73J
+a9mffQyl8yFqrafRNuaSCDHk5IhUpJHV/mlyfA7OKStLJTt9Q7oV9x/j6zijcHzV
+W00WbMCk8YJhK3iHNy6TQtB6vv8pPsnDAgPj0oIIdp5/ADtlK71CC17DuHY08qpl
+eDtqm9+Tg9cSfL21vBYhMD8BmQKBgQDQJcjB/18xOQaD3oGFG1Ku7XueqdCWXjug
+U3ynno/wY4ZETwlp2eIRkLtrB6zszgalUzE1Kwcp73LoK7+z6Q3ccee2/3k1C+WB
+2rzltZOjXplxg3TEC/u4RlUfL/4mvwRaMlnyxt2xE9sFE6n8fgjvVSZIdMwjaoUr
+eY4VNzcBXQKBgQCz4r+kCICaTW9AiQPL91hP9wzndAMIlVP4Vpu/UPDGrrita3Hn
+xwsBqSjgdm8ycEQ9s4oUGHi8EKH7vO1D4XNtQzk5jbC5KvfENrS9rjcQcDxdDBGH
+pbXPzhi1F+/S8vwC9kqHDPdOt9MyhrjgZHc9Uo85bKuVUPDJIe5UVfw9CQKBgFCP
+Xy0efqRZctkVBEIVOiI0DhVxmiaooCFETsm9R+59Rpknkfgi+SldP/yDwv0AHHhe
+Q3xVg/dKEsojLJYgTFoWx9z+8dWDHjftBhFN/q9LTM4vV8EM9kbzCb0BYTdz1OZn
++IJLT8Bac/l6C9+KlEC1TxTaB6xpbNNPv5scfLCNAoGBAODHgF+XOHHZHeizDImC
+a/8z+vtgsqmYULMzThwE1py28hU5wG96CFjPnDSDe0aJj1s7B+mD+NKRVcqzQd0t
+2IhmGclLuLivLrkJflwinabnVIqzkEPc4O3gcxegc+GPN9yRTtiFoAoKFNu7Zc5z
+ETmqcAthavrZdZSAtjq4fpgR
+-----END PRIVATE KEY-----
+"""
+_tls_dir = tmp / "tunnel-tls"
+_tls_dir.mkdir(parents=True, exist_ok=True)
+(_tls_dir / "cert.pem").write_text(_TEST_CERT, encoding="utf-8")
+(_tls_dir / "key.pem").write_text(_TEST_KEY, encoding="utf-8")
+cfg["tunnel"]["tls_required"] = True
+cfg["tunnel"]["sni"] = "localhost"
+cfg["tunnel"]["cert"] = str(_tls_dir / "cert.pem")
+cfg["tunnel"]["key"] = str(_tls_dir / "key.pem")
+cfg["tunnel"]["tls_dir"] = str(_tls_dir)
 core.normalize(cfg)
 
 core.init(db_path)
@@ -129,8 +189,22 @@ async def tunnel_flow():
     echo_srv = await asyncio.start_server(echo, "127.0.0.2", 38080)
     await edge.tunnel_start()
 
-    # 1) 控制连接握手
-    reader, writer = await asyncio.open_connection("127.0.0.1", 39481)
+    # 0) 默认强制 TLS：明文 HELLO 必须被拒绝（不接受认证也不回 OK）
+    raw_r, raw_w = await asyncio.open_connection("127.0.0.1", 39481)
+    raw_w.write(b"HELLO tok-alice\n")
+    await raw_w.drain()
+    try:
+        raw_reply = await asyncio.wait_for(raw_r.read(64), 3)
+    except Exception:
+        raw_reply = b""
+    raw_w.close()
+    assert not raw_reply.startswith(b"OK"), f"默认应拒绝明文控制连接: {raw_reply!r}"
+    print("  默认强制 TLS 生效：明文握手被拒绝")
+
+    # 1) 控制连接握手（TLS 校验服务端证书）
+    tls_ctx = ssl.create_default_context(cafile=str(_tls_dir / "cert.pem"))
+    reader, writer = await asyncio.open_connection(
+        "127.0.0.1", 39481, ssl=tls_ctx, server_hostname="localhost")
     writer.write(b"HELLO tok-alice\n")
     await writer.drain()
     hello = (await reader.readline()).decode().strip()
@@ -156,6 +230,15 @@ async def tunnel_flow():
     assert denied.startswith("ERRP 12222 ") and "保留端口" in denied, denied
     assert await edge.port_denied(45678) == "", "空闲高位端口不应被拒绝"
     print("  端口策略生效：保留清单拒绝，空闲端口可用（默认全开）")
+
+    # 2c) 单用户映射数量上限
+    tun["max_maps_per_user"] = 1
+    writer.write(b"A 38081 127.0.0.2\n")
+    await writer.drain()
+    cap_resp = (await reader.readline()).decode().strip()
+    tun["max_maps_per_user"] = 32
+    assert cap_resp.startswith("ERRP 38081 ") and "上限" in cap_resp, cap_resp
+    print("  单用户映射数量上限生效：超限声明被拒绝")
 
     # 3) 保活
     writer.write(b"PING\n")
@@ -229,11 +312,84 @@ async def tunnel_flow():
     writer.close()
     echo_srv.close()
     await echo_srv.wait_closed()
-    edge.tunnel_stop()
-    await asyncio.sleep(0.2)
+    await edge.tunnel_stop_async()
 
 
-asyncio.run(tunnel_flow())
+async def _run_tunnel_flow():
+    try:
+        await asyncio.wait_for(tunnel_flow(), timeout=60)
+    finally:
+        if edge._srv is not None or edge._RELAY is not None:
+            try:
+                await asyncio.wait_for(edge.tunnel_stop_async(), timeout=10)
+            except Exception:
+                pass
+
+
+asyncio.run(_run_tunnel_flow())
+
+print("== 5b. 出口私网封禁与按用户地址防火墙 ==")
+rules = edge.user_rules({"id": 7, "name": "alice"}, [])
+assert rules and rules[0].get("outboundTag") == "block"
+assert "127.0.0.0/8" in rules[0]["ip"] and "::1/128" in rules[0]["ip"]
+assert "169.254.0.0/16" in rules[0]["ip"] and "fc00::/7" in rules[0]["ip"]
+assert "u7-block" in edge._rule_tags({"id": 7, "name": "alice"})
+print("  Xray 每用户 blackhole 规则覆盖回环/私网/链路本地/元数据 OK")
+
+
+async def _fw_pair_test():
+    calls = []
+    orig_cmd, orig_backend, orig_have = net.cmd, net._fw_backend, net.have_bin
+
+    async def fake_cmd(*a, check=False, timeout=None):
+        calls.append(a)
+        return ""
+
+    try:
+        net.cmd = fake_cmd
+        net.have_bin = lambda name: True
+        net._fw_backend = False
+        await net.fw_open(23456, addr="2600:1:2:ff00::1234")
+        assert any("dynamic_pairs" in " ".join(map(str, c)) and "2600:1:2:ff00::1234 . 23456" in " ".join(map(str, c))
+                   for c in calls), calls
+        calls.clear()
+        await net.fw_close(23456, addr="2600:1:2:ff00::1234")
+        assert any("delete" in c and "dynamic_pairs" in " ".join(map(str, c)) for c in calls), calls
+        calls.clear()
+        net._fw_backend = True
+        await net.fw_open(23456, addr="2600:1:2:ff00::1234")
+        assert any(c[:2] == ("ufw", "allow") and "2600:1:2:ff00::1234" in c for c in calls), calls
+        calls.clear()
+        await net.fw_close(23456, addr="2600:1:2:ff00::1234")
+        assert any(c[:2] == ("ufw", "delete") and "2600:1:2:ff00::1234" in c for c in calls), calls
+    finally:
+        net.cmd, net._fw_backend, net.have_bin = orig_cmd, orig_backend, orig_have
+
+
+asyncio.run(_fw_pair_test())
+print("  映射端口按用户 /128 + 端口精确放行/撤销 OK（nft 与 ufw 双后端）")
+
+print("== 5c. 可信代理与登录响应最小化 ==")
+_saved_cfg = web.CFG
+_saved_pg = web.PUBLIC_GUARD
+web.CFG = {"server": {"trust_proxy_from": ["127.0.0.1"]}}
+web.PUBLIC_GUARD = web.Guard(cfg)
+
+
+class _FakeReq:
+    def __init__(self, remote, headers=None):
+        self.remote = remote
+        self.headers = headers or {}
+
+    async def json(self):
+        return {}
+
+
+assert web._client_ip(_FakeReq("127.0.0.1", {"X-Forwarded-For": "203.0.113.9"})) == "203.0.113.9"
+assert web._client_ip(_FakeReq("198.51.100.8", {"X-Forwarded-For": "203.0.113.9"})) == "198.51.100.8"
+web.CFG = _saved_cfg
+web.PUBLIC_GUARD = _saved_pg
+print("  仅 trust_proxy_from 可信代理采信 X-Forwarded-For OK")
 
 print("== 6. 反滥用：连接速率 / 并发上限 / 熔断 ==")
 
@@ -335,10 +491,13 @@ print("== 13. 控制面与管理接口防爆破 ==")
 edge.setup_guard(cfg)                       # 重置计数状态
 guard = edge.GUARD
 for _ in range(guard.auth_fails - 1):
-    assert guard.note_fail("2001:db8::9") is False
-assert guard.note_fail("2001:db8::9") is True, "认证失败达阈值应封禁来源"
-assert guard.ip_banned("2001:db8::9") > 0
-assert "2001:db8::9" in guard.banned_sources()
+    assert guard.note_fail("2001:db8::9", "tokhash1") is False
+assert guard.note_fail("2001:db8::9", "tokhash1") is True, "认证失败达阈值应封禁来源"
+assert guard.ip_banned("2001:db8::9", "tokhash1") > 0
+assert guard.ip_banned("2001:db8::9", "tokhash2") == 0, "不同令牌标识不应被连坐封禁"
+assert any(k.startswith("2001:db8::9|") for k in guard.banned_sources())
+guard.note_ok("2001:db8::9", "tokhash1")
+assert guard.ip_banned("2001:db8::9", "tokhash1") == 0, "合法令牌应清除本标识封禁"
 for _ in range(guard.conn_burst):
     assert guard.note_conn_ip("2001:db8::a") is True
 assert guard.note_conn_ip("2001:db8::a") is False, "同源新建连接应被限速"
@@ -381,8 +540,104 @@ assert upgraded.startswith("pbkdf2_sha256$"), upgraded
 assert core.verify_password("OldPass123", upgraded)
 assert not core.verify_password("WrongPass", upgraded)
 assert not core.verify_password("abc", "")
+assert core.validate_password("Abcd1234!xy", "pwtest") == ""
+assert "至少 10 位" in core.validate_password("Abc123!x", "pwtest")
+assert "常见" in core.validate_password("Password123!", "pwtest")
+assert core.validate_password("abcdefghijkl", "pwtest") != ""
+assert core.validate_password("Abcdefghij1!", "pwtest") == ""
 core.delete_user(uid4)
-print("  PBKDF2 加盐存储与旧哈希登录升级 OK")
+_orig_deadline = core._LEGACY_PASSWORD_DEADLINE
+core._LEGACY_PASSWORD_DEADLINE = 0
+assert not core.verify_password("OldPass123", core._legacy_hash_password("OldPass123")), \
+    "旧版哈希超过截止期限后必须拒绝"
+core._LEGACY_PASSWORD_DEADLINE = _orig_deadline
+print("  PBKDF2 加盐存储、旧哈希升级、截止期限与口令策略 OK")
+
+print("== 15b. 登录响应最小化与认证前缓冲上限 ==")
+import json as _json
+uid5 = core.next_user_id()
+core.add_user(uid5, "logintest", core.internal_ip(uid5),
+              core.addr_for("tunnel", uid5), 1, "pub5", "priv5", "uuid5", 0, 0, "tunnel")
+core.update_user(uid5, password_hash=core.hash_password("Abcd1234!xy"))
+core.add_tunnel_user(uid5, "tok-login")
+_saved_cfg = web.CFG
+_saved_pg = web.PUBLIC_GUARD
+web.CFG = cfg
+web.PUBLIC_GUARD = web.Guard(cfg)
+_keys_dir = Path(cfg["db"]["keys_dir"])
+_keys_dir.mkdir(parents=True, exist_ok=True)
+for _kname, _kval in (("x25519.pub", "dGVzdHB1Yg=="), ("x25519.priv", "dGVzdHByaXY="),
+                      ("shortid", "abcd1234")):
+    _kp_file = _keys_dir / _kname
+    if not _kp_file.exists():
+        _kp_file.write_text(_kval, encoding="utf-8")
+
+
+class _LoginReq:
+    remote = "203.0.113.77"
+    headers = {}
+
+    def __init__(self, payload):
+        self._payload = payload
+
+    async def json(self):
+        return self._payload
+
+
+_base = {"name": "logintest", "password": "Abcd1234!xy"}
+_resp = asyncio.run(web._login(_LoginReq(_base)))
+_body = _json.loads(_resp.text)
+_data = _body.get("data", {})
+assert _body.get("ok") is True and "vless" not in _data and "wg" not in _data, _body
+assert "tunnel_token" not in _data and _data.get("name") == "logintest", _body
+_resp = asyncio.run(web._login(_LoginReq(dict(_base, channels=["tunnel_token"]))))
+_data = _json.loads(_resp.text).get("data", {})
+assert _data.get("tunnel_token") == "tok-login" and "vless" not in _data, _data
+_resp = asyncio.run(web._login(_LoginReq(dict(_base, channels=["vless"]))))
+_data = _json.loads(_resp.text).get("data", {})
+assert _data.get("vless", "").startswith("vless://") and "tunnel_token" not in _data, _data
+_old_uuid = core.get_user(uid5)["uuid"]
+_resp = asyncio.run(web._rotate_account(_LoginReq(dict(_base, channel="vless"))))
+_body = _json.loads(_resp.text)
+assert _body.get("ok") is True and _body.get("data", {}).get("uuid") != _old_uuid, _body
+_resp = asyncio.run(web._rotate_account(_LoginReq(dict(_base, channel="tunnel_token"))))
+_body = _json.loads(_resp.text)
+assert _body.get("ok") is True and _body.get("data", {}).get("tunnel_token") != "tok-login", _body
+assert _body.get("data", {}).get("tunnel_token") == core.get_tunnel_user(uid5)["token"]
+_resp = asyncio.run(web._rotate_account(_LoginReq(
+    {"name": "logintest", "password": "WrongPass123!", "channel": "vless"})))
+assert _resp.status == 401, _resp.status
+web.CFG = _saved_cfg
+web.PUBLIC_GUARD = _saved_pg
+core.delete_user(uid5)
+
+
+class _FakeTransport:
+    def __init__(self):
+        self.closed = False
+
+    def get_extra_info(self, key):
+        return ("203.0.113.88", 12345) if key == "peername" else None
+
+    def pause_reading(self):
+        pass
+
+    def resume_reading(self):
+        pass
+
+    def write(self, data):
+        pass
+
+    def close(self):
+        self.closed = True
+
+
+_p = edge.ControlProtocol()
+_p.transport = _FakeTransport()
+_p.peer = "203.0.113.88"
+_p.data_received(b"A" * 5000)
+assert _p.closed and _p.transport.closed, "认证前超长缓冲必须直接断开"
+print("  登录默认不返回凭据、按 channels 裁剪；认证前 4KB 缓冲硬上限生效 OK")
 
 print("== 16. 直连数据面缓冲换档完整性 ==")
 import importlib.util

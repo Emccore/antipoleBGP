@@ -230,8 +230,9 @@ def render(cfg):
 
 # ---------------- apply ----------------
 
-def sh(cmd, check=False):
-    return subprocess.run(cmd, shell=True, capture_output=True, text=True, check=check)
+def sh(args, check=False, timeout=None):
+    """以参数列表执行外部命令（不经由 shell，避免命令注入）。"""
+    return subprocess.run(args, capture_output=True, text=True, check=check, timeout=timeout)
 
 
 def diff_preview(path, new):
@@ -278,20 +279,22 @@ def do_apply(cfg, restart=False, yes=False):
     mosdns_path = cfg.get("paths", {}).get("mosdns_conf", "")
     if mosdns_path and os.path.dirname(mosdns_path) == "/etc/mosdns":
         if restart:
-            r = sh("systemctl restart mosdns")
+            r = sh(["systemctl", "restart", "mosdns"])
             print("✓ mosdns 已重启" if r.returncode == 0 else f"✗ 重启失败：{r.stderr.strip()}")
         else:
-            r = sh("systemctl reload mosdns")
+            r = sh(["systemctl", "reload", "mosdns"])
             if r.returncode == 0:
                 print("✓ mosdns 已热重载")
             else:
                 print("! 热重载失败，尝试整体重启…")
-                r = sh("systemctl restart mosdns")
+                r = sh(["systemctl", "restart", "mosdns"])
                 print("✓ mosdns 已重启" if r.returncode == 0 else f"✗ 重启失败：{r.stderr.strip()}")
     wg = cfg.get("wg", {})
     if wg.get("enabled") and wg.get("conf") and os.path.exists("/usr/sbin/unbound"):
-        if sh("pgrep -x unbound").returncode == 0:
-            r = sh("systemctl try-restart unbound 2>/dev/null || kill -HUP $(pgrep -x unbound)")
+        if sh(["pgrep", "-x", "unbound"]).returncode == 0:
+            r = sh(["systemctl", "try-restart", "unbound"])
+            if r.returncode != 0:
+                r = sh(["pkill", "-HUP", "-x", "unbound"])
             print("✓ unbound 已重载" if r.returncode == 0 else "! unbound 重载失败（若由 antipole 托管，随其管理即可）")
         else:
             print("· unbound 未运行（由 antipole 服务按需拉起）")
@@ -423,7 +426,7 @@ def _cert_days(host, port):
     with tempfile.NamedTemporaryFile("w", suffix=".pem", delete=False) as t:
         t.write(pem); tmp = t.name
     try:
-        out = sh(f"openssl x509 -in {tmp} -noout -enddate").stdout.strip()
+        out = sh(["openssl", "x509", "-in", tmp, "-noout", "-enddate"]).stdout.strip()
     finally:
         os.unlink(tmp)
     end = datetime.strptime(out.split("=", 1)[1], "%b %d %H:%M:%S %Y %Z").replace(tzinfo=timezone.utc)
@@ -444,9 +447,9 @@ def cmd_doctor(cfg):
 
     print("▸ 服务状态")
     for svc in ("mosdns",):
-        r = sh(f"systemctl is-active {svc}")
+        r = sh(["systemctl", "is-active", svc])
         (good if r.stdout.strip() == "active" else bad_)(f"{svc}: {r.stdout.strip() or 'unknown'}")
-    if sh("pgrep -x unbound").returncode == 0:
+    if sh(["pgrep", "-x", "unbound"]).returncode == 0:
         good("unbound: 运行中（WG 内网 DNS）")
     else:
         warn_("unbound: 未运行（由 antipole 按需拉起，若无 WG 用户可忽略）")
@@ -511,9 +514,11 @@ def cmd_doctor(cfg):
 
 def cmd_status(cfg):
     for svc in ("mosdns",):
-        r = sh(f"systemctl is-active {svc}")
+        r = sh(["systemctl", "is-active", svc])
         print(f"{svc}: {r.stdout.strip()}")
-    out = sh("ss -lntup 2>/dev/null | grep -E ':(53|853|25353|8080)\\b'").stdout
+    r = sh(["ss", "-lntup"])
+    out = "\n".join(l for l in r.stdout.splitlines()
+                    if re.search(r":(53|853|25353|8080)\b", l))
     print(out.strip() or "（无相关监听）")
     geo = cfg.get("geosite_cn", "")
     bl = cfg.get("blocklist", {})
@@ -548,6 +553,16 @@ def cmd_test(args, cfg):
 
 NGINX_MTLS_CONF = "/etc/nginx-mtls/nginx.conf"
 
+_DOMAIN_RE = re.compile(
+    r"^(?:\*\.)?(?=.{1,253}$)"
+    r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
+    r"(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)+$")
+
+
+def _valid_domain(dom):
+    """严格校验域名（仅允许 hostname 字符与可选通配符前缀），避免进入 shell/命令参数时被注入。"""
+    return bool(_DOMAIN_RE.match(dom or ""))
+
 
 def _sub_tree(root, old, new, globs=()):
     """在 root 及 glob 列表命中的文本文件中执行 old→new 替换，返回改动文件清单。"""
@@ -567,10 +582,11 @@ def _sub_tree(root, old, new, globs=()):
 
 
 def _reload_all():
-    sh("systemctl reload mosdns || systemctl restart mosdns")
-    r = sh(f"/opt/nginx-mtls/sbin/nginx -t -c {NGINX_MTLS_CONF}")
+    if sh(["systemctl", "reload", "mosdns"]).returncode != 0:
+        sh(["systemctl", "restart", "mosdns"])
+    r = sh(["/opt/nginx-mtls/sbin/nginx", "-t", "-c", NGINX_MTLS_CONF])
     if r.returncode == 0:
-        sh(f"/opt/nginx-mtls/sbin/nginx -c {NGINX_MTLS_CONF} -s reload")
+        sh(["/opt/nginx-mtls/sbin/nginx", "-c", NGINX_MTLS_CONF, "-s", "reload"])
         print("✓ mosdns / nginx-mtls 已重载")
     else:
         print(f"✗ nginx -t 失败，未重载：{r.stderr.strip()}")
@@ -589,7 +605,8 @@ def cmd_addr(args, cfg):
     changed += _sub_tree(NGINX_MTLS_CONF, f"[{old}]", f"[{new}]")
     changed += _sub_tree(NGINX_MTLS_CONF, old, new, globs=["/etc/nginx-mtls/stream.d/*.conf"])
     print("已替换：" + ", ".join(dict.fromkeys(changed)))
-    sh("ufw allow proto tcp from any to any port 853,25353,11451,80 2>/dev/null || true")
+    sh(["ufw", "allow", "proto", "tcp", "from", "any", "to", "any",
+        "port", "853,25353,11451,80"], check=False)
     cfg2 = load_config(args.config)
     do_apply(cfg2, restart=True, yes=True)
     print(f"\n完成。请将相关域名 AAAA 记录更新为 [{new}]（Cloudflare 控制台）。")
@@ -599,6 +616,8 @@ def cmd_domain(args, cfg):
     """domain switch <新域名>：追加新域名到 SAN 证书，新旧域名同时有效。
     要求：新域名 AAAA 已解析至本服务器（80 端口验证入口自动追加该域名）。"""
     dom = args.domain
+    if not _valid_domain(dom):
+        sys.exit(f"域名格式非法：{dom}")
     dot = cfg.get("listen", {}).get("dot", {})
     cert, key = dot.get("cert", ""), dot.get("key", "")
     old_doms = _cert_domains(cfg)
@@ -622,21 +641,22 @@ def cmd_domain(args, cfg):
     if hit:
         shutil.copy2(NGINX_MTLS_CONF, NGINX_MTLS_CONF + ".bak-dom")
         open(NGINX_MTLS_CONF, "w", encoding="utf-8").write(new_ng)
-        r = sh(f"/opt/nginx-mtls/sbin/nginx -t -c {NGINX_MTLS_CONF}")
+        r = sh(["/opt/nginx-mtls/sbin/nginx", "-t", "-c", NGINX_MTLS_CONF])
         if r.returncode != 0:
             open(NGINX_MTLS_CONF, "w", encoding="utf-8").write(ng)
             sys.exit(f"nginx 配置校验失败，已回滚：{r.stderr.strip()}")
-        sh(f"/opt/nginx-mtls/sbin/nginx -c {NGINX_MTLS_CONF} -s reload")
+        sh(["/opt/nginx-mtls/sbin/nginx", "-c", NGINX_MTLS_CONF, "-s", "reload"])
         print("✓ 80 端口验证入口已追加新域名")
     if not _issue_san(all_doms):
         sys.exit("签发失败：确认新域名 AAAA 记录已解析至本服务器")
     for f in (cert, key):                       # 旧证书文件备份保留
         if os.path.exists(f):
             shutil.copy2(f, f + ".bak")
-    r = sh(f"/root/.acme.sh/acme.sh --install-cert -d {old_doms[0]} --ecc "
-           f"--fullchain-file {cert} --key-file {key} "
-           f"--reloadcmd 'systemctl reload mosdns; /opt/nginx-mtls/sbin/nginx "
-           f"-c {NGINX_MTLS_CONF} -s reload; logger -t acme-cert \"domain-add {dom}\"'")
+    reloadcmd = (f"systemctl reload mosdns; /opt/nginx-mtls/sbin/nginx "
+                 f"-c {NGINX_MTLS_CONF} -s reload; "
+                 f"logger -t acme-cert 'domain-add {dom}'")
+    r = sh(["/root/.acme.sh/acme.sh", "--install-cert", "-d", old_doms[0], "--ecc",
+            "--fullchain-file", cert, "--key-file", key, "--reloadcmd", reloadcmd])
     print(r.stdout.strip().splitlines()[-1] if r.stdout else "")
     # dns.yaml 记录 SAN 域名集合（后续 renew/cert 操作沿用）
     y = open(args.config, encoding="utf-8").read()
@@ -646,7 +666,7 @@ def cmd_domain(args, cfg):
         y = y.replace("    cert:", f"    domains:\n      - {dom}\n    cert:", 1)
     open(args.config, "w", encoding="utf-8").write(y)
     do_apply(load_config(args.config), restart=True, yes=True)
-    r = sh(f"openssl x509 -in {cert} -noout -enddate -ext subjectAltName")
+    r = sh(["openssl", "x509", "-in", cert, "-noout", "-enddate", "-ext", "subjectAltName"])
     print(r.stdout.strip())
     print("\n完成：新旧域名同时有效，均可用作 DoT/DoH 接入（旧客户端配置无需任何变更）。")
 
@@ -656,18 +676,28 @@ def _cert_domains(cfg):
     doms = cfg.get("listen", {}).get("dot", {}).get("domains") or []
     if not doms:
         cert = cfg.get("listen", {}).get("dot", {}).get("cert", "")
-        r = sh(f"openssl x509 -in {cert} -noout -subject")
+        r = sh(["openssl", "x509", "-in", cert, "-noout", "-subject"])
         cn = r.stdout.split("CN =")[-1].strip() if "=" in r.stdout else ""
         doms = [cn] if cn else []
-    return [d for d in doms if d]
+    doms = [d for d in doms if d]
+    for d in doms:
+        if not _valid_domain(d):
+            sys.exit(f"域名格式非法：{d}")
+    return doms
 
 
 def _issue_san(doms, force=False):
     """按域名集合签发 SAN 证书（webroot http-01）。返回是否成功。"""
-    f = "--force" if force else ""
-    flags = " ".join(f"-d {d}" for d in doms)
-    r = sh(f"/root/.acme.sh/acme.sh --issue {flags} -w /var/www/acme "
-           f"--keylength ec-256 {f} --server letsencrypt")
+    args = ["/root/.acme.sh/acme.sh", "--issue"]
+    for d in doms:
+        if not _valid_domain(d):
+            sys.exit(f"域名格式非法：{d}")
+        args += ["-d", d]
+    args += ["-w", "/var/www/acme", "--keylength", "ec-256"]
+    if force:
+        args.append("--force")
+    args += ["--server", "letsencrypt"]
+    r = sh(args)
     if r.returncode != 0:
         print(r.stdout.strip().splitlines()[-1] if r.stdout else "")
         return False
@@ -688,13 +718,13 @@ def cmd_cert_renew(cfg):
         if os.path.exists(f):
             shutil.copy2(f, f + ".bak")
     d = os.path.dirname(cert)
-    r = sh(f"/root/.acme.sh/acme.sh --install-cert -d {doms[0]} --ecc "
-           f"--fullchain-file {cert} --key-file {key} "
-           f"--reloadcmd 'systemctl reload mosdns; /opt/nginx-mtls/sbin/nginx "
-           f"-c /etc/nginx-mtls/nginx.conf -s reload; "
-           f"logger -t acme-cert \"manual-renew {doms[0]}\"'")
+    reloadcmd = (f"systemctl reload mosdns; /opt/nginx-mtls/sbin/nginx "
+                 f"-c /etc/nginx-mtls/nginx.conf -s reload; "
+                 f"logger -t acme-cert 'manual-renew {doms[0]}'")
+    r = sh(["/root/.acme.sh/acme.sh", "--install-cert", "-d", doms[0], "--ecc",
+            "--fullchain-file", cert, "--key-file", key, "--reloadcmd", reloadcmd])
     print(r.stdout.strip().splitlines()[-1] if r.stdout else "")
-    r = sh(f"openssl x509 -in {cert} -noout -enddate -ext subjectAltName")
+    r = sh(["openssl", "x509", "-in", cert, "-noout", "-enddate", "-ext", "subjectAltName"])
     print(r.stdout.strip())
 
 
@@ -711,7 +741,8 @@ def cmd_cert_password(cfg):
 def cmd_guard(args, cfg):
     """反滥用加固：53/udp 仅允许内网网段，显式拒绝其余来源（防范 DNS 反射放大）。"""
     print("▸ 对外 53/udp 监听检查")
-    out = sh("ss -lunp | grep ':53 '").stdout
+    r = sh(["ss", "-lunp"])
+    out = "\n".join(l for l in r.stdout.splitlines() if ":53 " in l)
     bad = [l for l in out.splitlines()
            if l and not re.search(r"(127\.0\.0\.1|\[?fd00:1::1\]?|\[?::1\]?|127\.0\.0\.53)", l)]
     if bad:
@@ -721,12 +752,13 @@ def cmd_guard(args, cfg):
     else:
         print("  ✓ 仅本机/WG 内网监听，无反射风险")
     print("▸ 防火墙规则（前段放行 WG 内网网段，末段拒绝其余来源的 53/udp）")
-    sh("ufw allow from fd00:1::/64 to any port 53 proto udp")
-    sh("ufw allow from 10.7.0.0/24 to any port 53 proto udp")
-    r = sh("ufw deny proto udp from any to any port 53")
+    sh(["ufw", "allow", "from", "fd00:1::/64", "to", "any", "port", "53", "proto", "udp"], check=False)
+    sh(["ufw", "allow", "from", "10.7.0.0/24", "to", "any", "port", "53", "proto", "udp"], check=False)
+    r = sh(["ufw", "deny", "proto", "udp", "from", "any", "to", "any", "port", "53"])
     print("  ✓ " + (r.stdout.strip().splitlines()[-1] if r.stdout else "规则已写入"))
-    r = sh("ufw status | grep '53/udp'")
-    print("  " + "\n  ".join(r.stdout.strip().splitlines()))
+    r = sh(["ufw", "status"])
+    lines = [l for l in r.stdout.splitlines() if "53/udp" in l]
+    print("  " + "\n  ".join(lines))
     print("▸ DoT/DoH 端口限速（每来源 IP，防公开递归资源滥用）")
     rl4 = ("-A ufw-before-input -p tcp -m multiport --dports 853,25353,11451"
            " -m conntrack --ctstate NEW -m hashlimit --hashlimit-above 30/second"
@@ -748,7 +780,7 @@ def cmd_guard(args, cfg):
         dirty = True
         print(f"  ✓ {path} 已写入限速规则")
     if dirty:
-        sh("ufw reload")
+        sh(["ufw", "reload"])
         print("  ✓ ufw 已重载")
     return 1 if bad else 0
 
@@ -833,8 +865,8 @@ def cmd_geosite(cfg, args):
     dest = cfg.get("geosite_cn") or "/etc/antipole-dns/geosite_cn.txt"
     n = _update_table(args.url or GEOSITE_URL, dest, "国内分流表", converter=_to_mosdns_domainset)
     print(f"国内分流表已更新（{n} 条）。运行 dnsctl apply 或 systemctl reload mosdns 生效。")
-    if not args.no_reload and sh("systemctl is-active mosdns").stdout.strip() == "active":
-        r = sh("systemctl reload mosdns")
+    if not args.no_reload and sh(["systemctl", "is-active", "mosdns"]).stdout.strip() == "active":
+        r = sh(["systemctl", "reload", "mosdns"])
         print("✓ mosdns 已热重载" if r.returncode == 0 else "! 热重载失败，请手动 dnsctl apply --restart")
 
 

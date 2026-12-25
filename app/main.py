@@ -74,6 +74,11 @@ async def bootstrap(cfg):
     except Exception as e:
         print(f"[boot] 地址守护初始化失败（未分配地址可能可达本机）: {e}")
 
+    try:
+        await net.egress_guard_init()
+    except Exception as e:
+        print(f"[boot] 出口私网封禁初始化失败: {e}")
+
     if cfg["warp"]["enabled"]:
         try:
             if await net.warp_up():
@@ -254,7 +259,10 @@ async def run(cfg):
         await asyncio.Event().wait()
     finally:
         edge.stop()
-        edge.tunnel_stop()
+        try:
+            await edge.tunnel_stop_async()
+        except Exception:
+            pass
         net.dns64_stop()
         if reg_runner:
             await reg_runner.cleanup()

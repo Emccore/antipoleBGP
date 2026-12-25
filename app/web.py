@@ -27,16 +27,22 @@ _DOMAIN_RE = re.compile(r"^[A-Za-z0-9]([A-Za-z0-9\-_.]*[A-Za-z0-9])?$")
 
 CFG = None
 GUARD = None
+PUBLIC_GUARD = None
 ROTATOR = None
 _CONN = None
 
 
 def setup(cfg: dict, guard, rotator, conn):
-    global CFG, GUARD, ROTATOR, _CONN
+    global CFG, GUARD, PUBLIC_GUARD, ROTATOR, _CONN
     CFG = cfg
     GUARD = guard
+    PUBLIC_GUARD = Guard(cfg)     # 登录/注册/改密与高权限管理接口分离计数，避免互相封禁
     ROTATOR = rotator
     _CONN = conn
+
+
+def _public_guard():
+    return PUBLIC_GUARD if PUBLIC_GUARD is not None else GUARD
 
 
 # ============================================================
@@ -51,15 +57,54 @@ def json_err(msg, status=400):
     return web.json_response({"ok": False, "error": msg}, status=status)
 
 
-def _client_ip(request) -> str:
-    remote = request.remote or ""
+def _norm_ip(raw: str) -> str:
+    text = str(raw or "").strip()
+    if text.startswith("[") and "]" in text:
+        text = text[1:text.index("]")]
     try:
-        addr = ipaddress.ip_address(remote)
+        addr = ipaddress.ip_address(text)
     except ValueError:
-        return remote.split(":")[0] or "unknown"
+        return ""
     if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped:
         addr = addr.ipv4_mapped
     return str(addr)
+
+
+def _trusted_proxy_nets():
+    nets = []
+    for item in (CFG.get("server", {}).get("trust_proxy_from") or []):
+        try:
+            nets.append(ipaddress.ip_network(str(item).strip(), strict=False))
+        except ValueError:
+            continue
+    return nets
+
+
+def _is_trusted_proxy(ip: str) -> bool:
+    try:
+        addr = ipaddress.ip_address(ip)
+    except ValueError:
+        return False
+    return any(addr in n for n in _trusted_proxy_nets())
+
+
+def _client_ip(request) -> str:
+    """来源地址：仅当直连对端来自 trust_proxy_from 时才采信 X-Forwarded-For。"""
+    remote = _norm_ip(request.remote or "")
+    if not remote:
+        raw = str(request.remote or "")
+        return raw.split(":")[0] if raw else "unknown"
+    if _is_trusted_proxy(remote):
+        xff = request.headers.get("X-Forwarded-For", "")
+        chain = [_norm_ip(x) for x in xff.split(",")]
+        chain = [x for x in chain if x]
+        # 从右向左剥掉可信代理，第一个非可信地址即真实客户端
+        for hop in reversed(chain):
+            if not _is_trusted_proxy(hop):
+                return hop
+        if chain:
+            return chain[0]
+    return remote
 
 
 def _ip_allowed(ip: str) -> bool:
@@ -186,13 +231,15 @@ def _match_token(got: str):
 
 def _require(request, need: str = "admin"):
     ip = _client_ip(request)
-    left = GUARD.login_blocked(ip)
-    if left:
-        return json_err(f"来源已封禁，{left} 秒后重试", 429)
     role = _match_token(_token_from(request))
     if role is None:
+        # 只有令牌错误才累计/触发封禁；正确令牌不会被同 IP 的爆破流量锁在门外
+        left = GUARD.login_blocked(ip)
+        if left:
+            return json_err(f"来源已封禁，{left} 秒后重试", 429)
         GUARD.login_fail(ip)
         return json_err("令牌无效", 401)
+    GUARD.login_ok(ip)
     if need == "admin" and role != "admin":
         return json_err("只读令牌无此操作权限", 403)
     return None
@@ -960,6 +1007,8 @@ async def abuse_sweep_loop():
                 await edge.GUARD.sweep()
             if GUARD:
                 GUARD.cleanup()
+            if PUBLIC_GUARD:
+                PUBLIC_GUARD.cleanup()
             core.prune_abuse(keep_days=7)
         except Exception as e:
             print(f"[abuse] 清理出错: {e}")
@@ -970,8 +1019,9 @@ async def abuse_sweep_loop():
 # ============================================================
 
 async def _register(request):
+    guard = _public_guard()
     ip = _client_ip(request)
-    if GUARD.login_blocked(ip):
+    if guard.login_blocked(ip):
         return json_err("来源已封禁", 429)
     data = await request.json()
     name = (data.get("name") or "").strip()
@@ -981,12 +1031,12 @@ async def _register(request):
         return json_err("用户名、密码与邀请码均为必填")
     if not _NAME_RE.match(name):
         return json_err("用户名格式不正确")
-    if len(password) < 8:
-        return json_err("密码长度至少 8 位")
+    if (err := core.validate_password(password, name)):
+        return json_err(err)
     if core.get_user_by_name(name):
         return json_err("用户名已存在", 409)
-    if not GUARD.reg_allowed(ip):
-        GUARD.ban(ip, 3600)
+    if not guard.reg_allowed(ip):
+        guard.ban(ip, 3600)
         return json_err("注册过于频繁，来源已临时封禁", 429)
     if not core.consume_invite(code, name):
         return json_err("邀请码无效或已使用", 403)
@@ -999,31 +1049,101 @@ async def _register(request):
 
 
 async def _login(request):
+    guard = _public_guard()
     ip = _client_ip(request)
-    if GUARD.login_blocked(ip):
+    if guard.login_blocked(ip):
         return json_err("来源已封禁", 429)
     data = await request.json()
     name = (data.get("name") or "").strip()
     password = (data.get("password") or "").strip()
     user = core.get_user_by_name(name)
     if not user or not core.verify_and_upgrade_password(user, password):
-        GUARD.login_fail(ip)
+        guard.login_fail(ip)
         return json_err("用户名或密码错误", 401)
-    GUARD.login_ok(ip)
-    domain = core.primary_domain()
+    guard.login_ok(ip)
+    # 登录响应默认只返回非敏感状态；凭据按调用方显式申请的 channels 裁剪返回，
+    # 避免一次响应同时泄露 VLESS/WG/隧道长期凭据。
+    requested = data.get("channels") or []
+    if not isinstance(requested, list):
+        return json_err("channels 必须为数组")
+    allowed = {"vless", "wg", "tunnel_token"}
+    channels = [str(c) for c in requested if str(c) in allowed]
     tunnel = core.get_tunnel_user(user["id"])
-    server_ip = await _server_ip()
-    return json_ok({
+    out = {
         "name": user["name"],
         "egress_ip": user["egress_ip"],
         "range": user.get("range_name", ""),
-        "vless": edge.vless_link(user, domain),
-        "wg": wg_config_text(user, server_ip) if server_ip else "",
-        "tunnel_token": tunnel["token"] if tunnel else None,
+        "available_channels": sorted(allowed if tunnel else (allowed - {"tunnel_token"})),
         "quota_mb": user["quota_mb"],
         "used_mb": round((user["used_up"] + user["used_down"]) / 1048576, 1),
         "max_mbps": user["max_mbps"],
-    })
+    }
+    domain = core.primary_domain()
+    if "vless" in channels:
+        out["vless"] = edge.vless_link(user, domain)
+    if "wg" in channels:
+        server_ip = await _server_ip()
+        out["wg"] = wg_config_text(user, server_ip) if server_ip else ""
+    if "tunnel_token" in channels and tunnel:
+        out["tunnel_token"] = tunnel["token"]
+    return json_ok(out)
+
+
+async def _rotate_account(request):
+    """登录口令验证后的凭据自助轮换（VLESS UUID / WG 密钥 / 隧道令牌）。"""
+    guard = _public_guard()
+    ip = _client_ip(request)
+    if guard.login_blocked(ip):
+        return json_err("来源已封禁", 429)
+    data = await request.json()
+    name = (data.get("name") or "").strip()
+    password = data.get("password") or ""
+    channel = str(data.get("channel") or "").strip()
+    if channel not in ("vless", "wg", "tunnel_token"):
+        return json_err("channel 必须为 vless / wg / tunnel_token")
+    user = core.get_user_by_name(name)
+    if not user or not core.verify_and_upgrade_password(user, password):
+        guard.login_fail(ip)
+        return json_err("用户名或密码错误", 401)
+    guard.login_ok(ip)
+    if channel == "vless":
+        new_uuid = str(uuidlib.uuid4())
+        core.update_user(user["id"], uuid=new_uuid)
+        fresh = core.get_user(user["id"])
+        try:
+            await edge.sync_user(fresh, True)
+        except Exception:
+            pass
+        return json_ok({"channel": "vless",
+                        "vless": edge.vless_link(fresh, core.primary_domain()),
+                        "uuid": new_uuid})
+    if channel == "wg":
+        priv, pub = await gen_wg_key()
+        old_pub = user.get("pubkey") or ""
+        core.update_user(user["id"], privkey=priv, pubkey=pub)
+        fresh = core.get_user(user["id"])
+        try:
+            if old_pub:
+                await net.wg_del_peer(user["id"], old_pub)
+            await net.wg_add_peer(user["id"], pub)
+        except Exception:
+            pass
+        server_ip = await _server_ip()
+        return json_ok({"channel": "wg", "pubkey": pub,
+                        "wg": wg_config_text(fresh, server_ip) if server_ip else ""})
+    tunnel = core.get_tunnel_user(user["id"])
+    if not tunnel:
+        return json_err("该账号未开通隧道", 404)
+    old_token = tunnel["token"]
+    new_token = secrets.token_hex(16)
+    core.update_tunnel_user(user["id"], token=new_token)
+    old_session = edge._sessions.get(old_token)
+    if old_session is not None:
+        try:
+            await old_session.close()
+        except Exception:
+            pass
+    return json_ok({"channel": "tunnel_token", "tunnel_token": new_token})
 
 
 _REGISTER_PAGE = """<!doctype html><meta charset="utf-8">
@@ -1034,7 +1154,7 @@ pre{background:#f5f5f5;padding:10px;white-space:pre-wrap}</style>
 <h3>账号注册</h3>
 <form id="f">
 <input name="name" placeholder="用户名（字母数字._-）" required>
-<input name="password" type="password" placeholder="密码（至少 8 位）" required>
+<input name="password" type="password" placeholder="密码（至少 10 位，含大小写/数字/符号三类）" required>
 <input name="invite" placeholder="邀请码" required>
 <button>注册</button></form>
 <pre id="out"></pre>
@@ -1096,4 +1216,5 @@ def make_register_app() -> web.Application:
     app.router.add_get("/", _index)
     app.router.add_post("/api/register", _register)
     app.router.add_post("/api/login", _login)
+    app.router.add_post("/api/account/rotate", _rotate_account)
     return app

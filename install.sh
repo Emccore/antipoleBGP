@@ -18,8 +18,8 @@
 #    PREFIX        已广播的前缀（建议 /48，允许 /32~/64，如 2600:xxxx:xxxx:xxxx::/48）
 #    ADMIN_TOKEN   管理 API 访问令牌（缺省随机生成）
 #    ADMIN_ALLOW   管理 API 来源白名单（逗号分隔）
-#    REMOTE        项目压缩包地址（跳过本地文件拷贝）
-#    GH            GitHub 下载镜像前缀（覆盖默认镜像列表）
+#    REMOTE        项目压缩包地址（跳过本地文件拷贝；必须同时设置 REMOTE_SHA256）
+#    REMOTE_SHA256 项目压缩包的 SHA256（64 位十六进制，REMOTE 下载后强制校验）
 # ============================================================
 set -euo pipefail
 
@@ -27,6 +27,18 @@ INST_VERSION="V3.20"
 APP_DIR=${APP_DIR:-/root/antipole}
 CONF_DIR=${CONF_DIR:-/etc/antipole}
 APT_UPDATED=0
+
+# GitHub 下载镜像白名单（脚本内固定，禁止通过环境变量自由覆盖）
+GH_MIRRORS=(
+    "https://v6.gh-proxy.org/https://github.com"
+    "https://g.10242048.shop"
+    "https://github.com"
+    "https://ghfast.top/https://github.com"
+)
+
+# acme.sh 固定版本（官方仓库 tag）与对应 tag tarball 的 SHA256
+ACME_VER="v3.1.8"
+ACME_SHA256="86aaff8ad8b4fd1c93a3fd376d2f7a90640d904fd84ccb28fdb60bdd72a1a3a7"
 
 say(){ printf "\033[1;34m[antipole v%s]\033[0m %s\n" "$INST_VERSION" "$*"; }
 die(){ printf "\033[1;31m[antipole 失败]\033[0m %s\n" "$*"; exit 1; }
@@ -150,9 +162,19 @@ cleanup_apt_sources() {
 fetch_project() {
     SRC_DIR=""
     if [ -n "${REMOTE:-}" ]; then
+        local want_sha="${REMOTE_SHA256:-}"
+        if ! printf '%s' "$want_sha" | grep -Eq '^[0-9a-fA-F]{64}$'; then
+            die "使用 REMOTE 时必须同时设置 REMOTE_SHA256（64 位十六进制 SHA256），已拒绝下载未校验的项目包"
+        fi
+        want_sha=$(printf '%s' "$want_sha" | tr 'A-F' 'a-f')
         say "从远端下载项目: $REMOTE"
         TMP=$(mktemp -d)
         curl -fsSL "$REMOTE" -o "$TMP/src.tar.gz" || die "项目包下载失败: $REMOTE"
+        if ! printf '%s  %s\n' "$want_sha" "$TMP/src.tar.gz" | sha256sum -c - >/dev/null 2>&1; then
+            rm -f "$TMP/src.tar.gz"
+            die "项目包 SHA256 校验失败（REMOTE_SHA256 不匹配），已终止安装"
+        fi
+        say "项目包 SHA256 校验通过"
         tar xzf "$TMP/src.tar.gz" -C "$TMP"
         SRC_DIR=$(ls -d "$TMP"/*/ | head -1)
         [ -n "$SRC_DIR" ] || die "项目包结构不正确"
@@ -172,10 +194,7 @@ install_xray() {
     else
         asset="Xray-linux-64.zip";        want_sha="$XRAY_AMD64_SHA256"
     fi
-    for base in "${GH:-https://v6.gh-proxy.org/https://github.com}" \
-                "https://g.10242048.shop" \
-                "https://github.com" \
-                "https://ghfast.top/https://github.com"; do
+    for base in "${GH_MIRRORS[@]}"; do
         zip=/tmp/xray.zip
         echo "    下载源: $base ($asset)"
         if curl -fsSL --connect-timeout 20 \
@@ -205,10 +224,7 @@ install_wgcf() {
     else
         asset="wgcf_${WGCF_VER}_linux_amd64"; want_sha="$WGCF_AMD64_SHA256"
     fi
-    for base in "${GH:-https://v6.gh-proxy.org/https://github.com}" \
-                "https://g.10242048.shop" \
-                "https://github.com" \
-                "https://ghfast.top/https://github.com"; do
+    for base in "${GH_MIRRORS[@]}"; do
         if curl -fsSL --connect-timeout 10 \
                 "${base}/ViRb3/wgcf/releases/download/v${WGCF_VER}/${asset}" \
                 -o /tmp/wgcf 2>/dev/null \
@@ -222,16 +238,36 @@ install_wgcf() {
     return 1
 }
 
-# ---------- 4. acme.sh（证书签发） ----------
+# ---------- 4. acme.sh（固定版本 + SHA256 校验，非交互安装） ----------
 install_acme() {
     local home_acme="/root/.acme.sh/acme.sh"
     [ -f "$home_acme" ] && return 0
-    if ! curl -fsSL https://get.acme.sh | sh -s email=admin@example.com 2>/dev/null; then
-        echo "    官方安装脚本不可达，尝试 gitee 镜像…"
-        curl -fsSL https://gitee.com/neilpang/acme.sh/raw/master/install.sh -o /tmp/acme-i.sh \
-            && { [ -s /tmp/acme-i.sh ] && sh /tmp/acme-i.sh -s email=admin@example.com 2>/dev/null; } \
-            || echo "    acme.sh 安装失败；需要使用证书时手动安装"
-    fi
+    local base tmpdir tarball srcdir
+    tmpdir=$(mktemp -d)
+    tarball="$tmpdir/acme.sh-${ACME_VER}.tar.gz"
+    for base in "${GH_MIRRORS[@]}"; do
+        echo "    下载源: $base (acme.sh ${ACME_VER})"
+        if curl -fsSL --connect-timeout 20 --max-time 120 \
+                "${base}/acmesh-official/acme.sh/archive/refs/tags/${ACME_VER}.tar.gz" \
+                -o "$tarball" 2>/dev/null \
+           && [ -s "$tarball" ] \
+           && echo "${ACME_SHA256}  ${tarball}" | sha256sum -c - >/dev/null 2>&1; then
+            if tar xzf "$tarball" -C "$tmpdir"; then
+                srcdir="$tmpdir/acme.sh-${ACME_VER#v}"
+                if [ -f "$srcdir/acme.sh" ] \
+                   && (cd "$srcdir" && sh ./acme.sh --install -m admin@example.com >/dev/null 2>&1) \
+                   && [ -x "$home_acme" ]; then
+                    rm -rf "$tmpdir"
+                    echo "    acme.sh 安装完成（固定版本 ${ACME_VER}）"
+                    return 0
+                fi
+            fi
+        fi
+        rm -f "$tarball"
+    done
+    rm -rf "$tmpdir"
+    echo "    acme.sh 下载校验或安装失败；需要使用证书时请手动从官方仓库固定版本（${ACME_VER}）安装"
+    return 0
 }
 
 # ---------- 5. Python 依赖 ----------

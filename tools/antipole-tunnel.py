@@ -25,6 +25,8 @@ import argparse
 import asyncio
 import base64
 import configparser
+import hashlib
+import hmac
 import os
 import random
 import signal
@@ -72,8 +74,7 @@ PIPE_CHUNK_MAX = 262144    # 持续读满（下游有积压）时的加倍上限
 # 等敏感端口不纳入默认（需要时显式 --map 指定）。
 DEFAULT_MAPS = ("22", "80", "443", "8080", "8443")
 SENSITIVE_PORTS = {53, 179, 18281, 18282}
-# TLS 包裹为可选能力：默认走明文 TCP（服务端 tunnel.sni/cert/key 与客户端 --sni
-# 同时配置才启用加密），避免证书/域名配置抬高使用门槛
+# 默认强制 TLS：未显式 --no-tls 时一律加密；SNI 默认取 --server 的域名/IP
 DEFAULT_SNI = ""
 
 
@@ -120,22 +121,48 @@ def parse_map(item: str):
     return ip or "127.0.0.1", int(port)
 
 
-def effective_sni(opt) -> str:
-    """生效的 TLS SNI：显式配置优先，否则用内置默认；--no-tls 关闭加密。"""
+def effective_sni(opt, host: str = "") -> str:
+    """生效的 TLS SNI：显式 --sni 优先，其次 --server 的主机名/IP；--no-tls 才关闭加密。"""
     if getattr(opt, "no_tls", False):
         return ""
-    return (getattr(opt, "sni", "") or "").strip() or DEFAULT_SNI
+    return ((getattr(opt, "sni", "") or "").strip()
+            or (host or "").strip() or DEFAULT_SNI)
 
 
-def ssl_context(opt):
-    """按需构造 TLS 上下文（默认明文，仅 --sni 时启用）。"""
-    if not effective_sni(opt):
+def normalize_cert_pin(pin: str) -> str:
+    text = (pin or "").strip().lower().replace(":", "").replace(" ", "")
+    if text and (len(text) != 64 or any(c not in "0123456789abcdef" for c in text)):
+        raise ValueError("--pin-cert-sha256 需为 64 位十六进制 SHA256 指纹")
+    return text
+
+
+def ssl_context(opt, host: str = ""):
+    """构造 TLS 上下文：默认校验系统 CA 与主机名；提供 pin 时以证书指纹作为信任锚。"""
+    if getattr(opt, "no_tls", False):
         return None
+    pin = normalize_cert_pin(getattr(opt, "pin_cert_sha256", "") or "")
     ctx = ssl.create_default_context()
-    if getattr(opt, "insecure", False):
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+    if pin or getattr(opt, "insecure", False):
+        # pin 模式下不信任 CA，而是握手后严格比对证书 DER 的 SHA256
         ctx.check_hostname = False
         ctx.verify_mode = ssl.CERT_NONE
     return ctx
+
+
+def verify_cert_pin(writer, opt) -> None:
+    """握手后校验证书 SHA256 指纹；不匹配立即断开，避免向中间人发送令牌。"""
+    pin = normalize_cert_pin(getattr(opt, "pin_cert_sha256", "") or "")
+    if not pin:
+        return
+    sslobj = writer.get_extra_info("ssl_object")
+    der = sslobj.getpeercert(binary_form=True) if sslobj is not None else None
+    if not der:
+        raise ConnectionError("无法读取服务端证书，指纹校验失败")
+    actual = hashlib.sha256(der).hexdigest()
+    if not hmac.compare_digest(actual, pin):
+        raise ConnectionError(
+            f"服务端证书指纹不匹配（期望 {pin[:16]}…，实际 {actual[:16]}…）")
 
 
 # 链路保活参数：NAT/防火墙 TCP 表项普遍 30~60s 回收，应用层心跳须更密；
@@ -300,7 +327,7 @@ class TunnelClient:
         self.rtt_ms = None                         # 最近一次应用层 PING/PONG 往返延迟
         self._pipes = 0                            # 直连通道计数（用于日志限流）
         self._pipe_errs = 0                        # 直连通道异常收尾计数（日志限流）
-        self.sni = effective_sni(opt)              # 生效 SNI（默认启用 TLS 包裹）
+        self.sni = effective_sni(opt, self.host)   # 生效 SNI（默认启用 TLS）
         self.sla = sla or SlaStats()
         if self.sla.up_since is None:
             self.sla.up_since = time.monotonic()
@@ -308,7 +335,7 @@ class TunnelClient:
     # ---------- 连接与握手 ----------
 
     async def connect(self):
-        ssl_ctx = ssl_context(self.opt)
+        ssl_ctx = ssl_context(self.opt, self.host)
         # 连接超时：高延迟/被黑洞的链路若只依赖系统 TCP 超时，客户端会卡住两分钟不重连
         try:
             self.reader, self.writer = await asyncio.wait_for(
@@ -317,6 +344,11 @@ class TunnelClient:
                                         limit=1 << 20), 15)
         except asyncio.TimeoutError:
             raise ConnectionError(f"连接 {self.host}:{self.port} 超时（15 秒）")
+        try:
+            verify_cert_pin(self.writer, self.opt)
+        except Exception:
+            self.writer.close()
+            raise
         _enable_keepalive(self.writer)
         # r1：声明本客户端支持「回连数据面」，由服务端决定是否启用
         caps = b" r1" if self.direct else b""
@@ -577,10 +609,11 @@ class TunnelClient:
         try:
             relay_r, relay_w = await asyncio.wait_for(
                 asyncio.open_connection(self.host, self.relay_port,
-                                        ssl=ssl_context(self.opt),
+                                        ssl=ssl_context(self.opt, self.host),
                                         server_hostname=self.sni or None,
                                         limit=1 << 20), 15)
-        except (OSError, asyncio.TimeoutError) as e:
+            verify_cert_pin(relay_w, self.opt)
+        except (OSError, asyncio.TimeoutError, ConnectionError, ValueError) as e:
             print(f"数据面回连失败（{e}），该连接已丢弃")
             return
         _enable_keepalive(relay_w)
@@ -798,12 +831,13 @@ async def request_cert(opt) -> int:
     前置条件：域名已添加 AAAA 记录，指向本账号的隧道静态地址。
     """
     host, port = parse_server(opt.server)
-    ssl_ctx = ssl_context(opt)            # 默认走 TLS（见 effective_sni）
-    sni = effective_sni(opt)
+    ssl_ctx = ssl_context(opt, host)      # 默认强制 TLS
+    sni = effective_sni(opt, host)
     try:
         reader, writer = await asyncio.open_connection(
             host, port, ssl=ssl_ctx, server_hostname=sni or None)
-    except OSError as e:
+        verify_cert_pin(writer, opt)
+    except (OSError, ConnectionError, ValueError) as e:
         print(f"连接失败：{e}")
         return 1
     writer.write(b"HELLO " + opt.token.encode() + b"\n")
@@ -946,6 +980,7 @@ def load_config(path: str):
         "server": text("server"),
         "token": text("token"),
         "sni": text("sni"),
+        "pin_cert_sha256": text("pin_cert_sha256"),
         "maps": maps,
         "retry": number("retry"),
         "ping": number("ping"),
@@ -972,9 +1007,11 @@ def main():
                         help=f"保活间隔秒（默认 {PING_INTERVAL}，0 关闭）；"
                              f"密心跳保住 NAT 表项并加快断线发现")
     parser.add_argument("--stats", type=int, default=None, help="状态输出间隔秒（默认 10，0 关闭）")
-    parser.add_argument("--sni", help="TLS 包裹的 SNI（服务端启用加密时才需要，默认明文 TCP）")
+    parser.add_argument("--sni", help="TLS SNI（默认取 --server 的域名/IP）")
+    parser.add_argument("--pin-cert-sha256", default="",
+                        help="固定服务端证书 SHA256 指纹（自签名证书场景，可带冒号）")
     parser.add_argument("--no-tls", action="store_true",
-                        help="强制明文 TCP（默认即明文，保留该开关便于脚本显式声明）")
+                        help="禁用 TLS 使用明文（仅兼容旧服务端，不推荐且会打印告警）")
     parser.add_argument("--relay-port", type=int, default=0,
                         help="数据面回连端口（默认=控制端口+1，即服务端 relay_port）")
     parser.add_argument("--no-direct", action="store_true",
@@ -991,13 +1028,20 @@ def main():
     parser.add_argument("--once", action="store_true", help="只连一次，断开即退出")
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     args = parser.parse_args()
+    if args.no_tls:
+        print("警告：--no-tls 已禁用传输加密，令牌与流量将明文传输，仅限兼容旧服务端临时使用")
     if args.insecure:
         print("警告：--insecure 已关闭 TLS 证书校验，仅限诊断环境使用，公网请勿开启")
 
     file_cfg = load_config(args.config) if args.config else {}
-    for key in ("server", "token", "sni"):
+    for key in ("server", "token", "sni", "pin_cert_sha256"):
         if not getattr(args, key) and file_cfg.get(key):
             setattr(args, key, file_cfg[key])
+    if not args.no_tls:
+        try:
+            args.pin_cert_sha256 = normalize_cert_pin(args.pin_cert_sha256)
+        except ValueError as e:
+            parser.error(str(e))
     for key, default in (("retry", 5), ("ping", PING_INTERVAL), ("stats", 10)):
         if getattr(args, key) is None:
             value = file_cfg.get(key)
