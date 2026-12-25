@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-antipoleBGP 出口调度管理系统 V3.27.2
+antipoleBGP 出口调度管理系统 V3.28.0
 
 面向大规模多用户场景的 IPv6 出口调度与网络接入管理系统：
 BGP 广播前缀并为每个用户分配独立 /128 出口，集成 VLESS Reality 代理、

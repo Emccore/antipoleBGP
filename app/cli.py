@@ -869,6 +869,12 @@ antipoleBGP 出口调度管理系统 V3.20 管理命令
     antipole scrub check               校验配置（份额、死端口冲突）
     antipole scrub add-node <名称> <主机> [--share N] [--ports P1,P2] [--remote root@主机]
                                        一键添加从节点并签发 mTLS 证书（可自动 SSH 部署）
+    antipole scrub sync-node <名称>|--all      重新生成并同步从节点配置/证书/程序
+    antipole scrub remove-node <名称> [--remote]   移除从节点（可选远程停服清理）
+    antipole scrub tls-init --domain <域名> [--advertise 地址]   签发带域名 SAN 的主节点证书
+    antipole scrub limits [--max-mbps N] [--quota-gb N] [--no-sync]   调整限额并同步从节点
+    antipole scrub reset-usage <名称>|--all [--counters]   清零从节点本月流量/主节点计数
+    antipole scrub test-security|test-performance   安全 / 性能命令化自检
     antipole scrub status|start|stop|restart   服务生命周期
 
   命名网段（多业务 IP 分段）
@@ -926,9 +932,15 @@ async def cmd_scrub(cfg, args):
     """四从一主清洗集群：状态、配置校验与 systemd 生命周期。"""
     action = getattr(args, "action", "status")
     script = BASE / "tools" / "scrub-cluster.py"
-    if action == "add-node":
+    admin_actions = {
+        "add-node": "add_node", "sync-node": "sync_node", "remove-node": "remove_node",
+        "reset-usage": "reset_usage", "limits": "limits", "tls-init": "tls_init",
+        "test-security": "test_security", "test-performance": "test_performance",
+    }
+    if action in admin_actions:
         from . import scrub_admin
-        rc = scrub_admin.add_node(Path(_cfg_path()), cfg, args)
+        fn = getattr(scrub_admin, admin_actions[action])
+        rc = fn(Path(_cfg_path()), cfg, args)
         sys.exit(rc)
     if action == "check":
         r = subprocess.run([sys.executable, str(script), "--config", cfg.get("_path", _cfg_path()),
@@ -1123,6 +1135,31 @@ def build_parser() -> argparse.ArgumentParser:
     node.add_argument("--ports", default="")
     node.add_argument("--remote", default="")
     node.add_argument("--ssh-port", type=int, default=22)
+    sync_p = scrub_sub.add_parser("sync-node", help="重新生成并同步从节点配置/证书/程序")
+    sync_p.add_argument("name", nargs="?", default="")
+    sync_p.add_argument("--all", action="store_true")
+    sync_p.add_argument("--ssh-port", type=int, default=22)
+    rm_p = scrub_sub.add_parser("remove-node", help="移除从节点")
+    rm_p.add_argument("name")
+    rm_p.add_argument("--remote", action="store_true")
+    rm_p.add_argument("--ssh-port", type=int, default=22)
+    tls_p = scrub_sub.add_parser("tls-init", help="初始化/更新主节点清洗 mTLS 证书")
+    tls_p.add_argument("--domain", default="")
+    tls_p.add_argument("--advertise", default="")
+    lim_p = scrub_sub.add_parser("limits", help="调整单机限速与月度配额")
+    lim_p.add_argument("--max-mbps", type=float, default=None)
+    lim_p.add_argument("--quota-gb", type=float, default=None)
+    lim_p.add_argument("--no-sync", action="store_true")
+    lim_p.add_argument("--ssh-port", type=int, default=22)
+    rst_p = scrub_sub.add_parser("reset-usage", help="清零从节点本月流量")
+    rst_p.add_argument("name", nargs="?", default="")
+    rst_p.add_argument("--all", action="store_true")
+    rst_p.add_argument("--counters", action="store_true")
+    rst_p.add_argument("--ssh-port", type=int, default=22)
+    scrub_sub.add_parser("test-security", help="清洗集群安全自检")
+    perf_p = scrub_sub.add_parser("test-performance", help="清洗集群性能自检")
+    perf_p.add_argument("--seconds", type=float, default=3.0)
+    perf_p.add_argument("--samples", type=int, default=200)
     return parser
 
 
@@ -1164,7 +1201,10 @@ _SUBROUTES = {
              "check": cmd_cert_check},
     "scrub": {"status": cmd_scrub, "start": cmd_scrub, "stop": cmd_scrub,
               "restart": cmd_scrub, "show": cmd_scrub, "check": cmd_scrub,
-              "add-node": cmd_scrub},
+              "add-node": cmd_scrub, "sync-node": cmd_scrub,
+              "remove-node": cmd_scrub, "tls-init": cmd_scrub,
+              "limits": cmd_scrub, "reset-usage": cmd_scrub,
+              "test-security": cmd_scrub, "test-performance": cmd_scrub},
 }
 
 

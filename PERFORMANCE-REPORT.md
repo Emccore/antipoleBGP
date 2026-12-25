@@ -56,7 +56,7 @@
 
 ## 6. 架构与安全交付（V3.19~V3.20）
 
-- VLESS 统一固定接入 `2001:db8::1145`（xray.listen）+ 自填域名 `xray.announce`（现 vless.example.net）——链接不再依赖 Vultr 动态主地址
+- VLESS 统一固定接入 `2001:db8::1145`（xray.listen，文档占位）+ 自填域名 `xray.announce`——链接不再依赖动态主地址
 - 伪装强化：Reality 80→443（与 dest 站点对齐，探测者拿 Apple EV 证书）、80 常驻原创伪装站（1.6KB 零侵权）、去除无意义 fallbacks
 - 配置治理：内核调优固化 install.sh、服务配置口径修正为 `/etc/antipole/config.yaml`、事故恢复流程验证
 

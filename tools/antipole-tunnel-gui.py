@@ -1947,8 +1947,8 @@ class MainWindow(QWidget):
         c.addWidget(self.login_lock)
 
         self.ed_server = QLineEdit(self.cfg.get("server", ""))
-        self.ed_server.setPlaceholderText(T("接入地址，如 [abgp.2008828.xyz]:18281",
-                                           "Server address, e.g. [abgp.2008828.xyz]:18281"))
+        self.ed_server.setPlaceholderText(T("接入地址，如 abgp.2008828.xyz:18281",
+                                           "Server address, e.g. abgp.2008828.xyz:18281"))
         self.ed_token = QLineEdit(self.cfg.get("token", ""))
         self.ed_token.setPlaceholderText(T("UserID（隧道令牌）", "UserID (tunnel token)"))
         self.ed_token.setEchoMode(QLineEdit.Password)
