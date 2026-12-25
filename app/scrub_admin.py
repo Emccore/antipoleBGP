@@ -184,7 +184,9 @@ def _remote_deploy(remote: str, ssh_port: int, unit_name: str, bundle: Path,
         r = subprocess.run(scp + [str(local), f"{target}:{dest}"], capture_output=True, text=True)
         if r.returncode != 0:
             return False, r.stderr.strip()[:240] or f"上传失败：{local.name}"
-    cmd = (f"chmod 600 /etc/antipole/scrub-tls/node.key && "
+    cmd = ("chmod 700 /etc/antipole/scrub-tls && "
+           "chmod 600 /etc/antipole/scrub-tls/node.key /root/antipole/scrub-replica.json && "
+           "chmod 600 /root/antipole/scrub-usage.json 2>/dev/null || true; "
            f"systemctl daemon-reload && systemctl enable --now {unit_name} && "
            f"systemctl restart {unit_name} && systemctl is-active --quiet {unit_name}")
     r = subprocess.run(ssh + [cmd], capture_output=True, text=True)
@@ -258,11 +260,17 @@ def add_node(cfg_path: Path, cfg: dict, args) -> int:
     bundle = NODE_DIR / name
     if bundle.exists():
         shutil.rmtree(bundle, ignore_errors=True)
-    bundle.mkdir(parents=True, exist_ok=True)
+    NODE_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
+    bundle.mkdir(parents=True, exist_ok=True, mode=0o700)
+    try:
+        bundle.chmod(0o700)
+    except OSError:
+        pass
     bcfg = _load_bundle_cfg(cfg, all_reps, name, host, ports, share, max_mbps,
                             quota_gb, master_host, tls_enabled)
-    (bundle / "scrub-replica.json").write_text(
-        json.dumps(bcfg, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    cfg_out = bundle / "scrub-replica.json"
+    cfg_out.write_text(json.dumps(bcfg, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    cfg_out.chmod(0o600)
     unit = f"""[Unit]
 Description=antipoleBGP scrub replica ({name})
 After=network-online.target
@@ -436,8 +444,17 @@ def _build_node_bundle(cfg: dict, rep: dict, reuse_cert: bool = True):
     if not master_host:
         raise RuntimeError("scrub.advertise_host 未设置")
     tls_enabled = bool(sc.get("tls_ca") and sc.get("tls_cert") and sc.get("tls_key"))
+    NODE_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
+    try:
+        NODE_DIR.chmod(0o700)
+    except OSError:
+        pass
     bundle = NODE_DIR / name
-    bundle.mkdir(parents=True, exist_ok=True)
+    bundle.mkdir(parents=True, exist_ok=True, mode=0o700)
+    try:
+        bundle.chmod(0o700)
+    except OSError:
+        pass
     tls_ok = False
     if tls_enabled:
         crt = bundle / "node.crt"
@@ -457,8 +474,9 @@ def _build_node_bundle(cfg: dict, rep: dict, reuse_cert: bool = True):
     all_reps = [dict(r) for r in sc.get("replicas") or []]
     bcfg = _load_bundle_cfg(cfg, all_reps, name, host, ports, share, max_mbps,
                             quota_gb, master_host, tls_enabled)
-    (bundle / "scrub-replica.json").write_text(
-        json.dumps(bcfg, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    cfg_out = bundle / "scrub-replica.json"
+    cfg_out.write_text(json.dumps(bcfg, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    cfg_out.chmod(0o600)
     unit = f"""[Unit]
 Description=antipoleBGP scrub replica ({name})
 After=network-online.target
