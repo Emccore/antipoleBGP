@@ -1634,7 +1634,7 @@ class PublicProtocol(asyncio.Protocol):
             if SCRUB_TLS is not None:
                 kwargs = {"ssl": SCRUB_TLS, "server_hostname": host}
             _, writer = await asyncio.wait_for(
-                asyncio.open_connection(host, int(port_text), **kwargs), timeout=1.5)
+                asyncio.open_connection(host, int(port_text), **kwargs), timeout=3.0)
             while not self.closed:
                 try:
                     data = await asyncio.wait_for(self.scrub_queue.get(), timeout=60)

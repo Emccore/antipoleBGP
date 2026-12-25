@@ -123,7 +123,9 @@ class TokenRateLimiter:
 
     def __init__(self, rate_bps: float):
         self.rate = float(rate_bps)
-        self.tokens = self.rate
+        # 令牌桶容量限制在 64KB 以内，避免初始突发导致短时超过标称清洗速率
+        self.cap = min(self.rate, 65536.0) if self.rate > 0 else 0.0
+        self.tokens = self.cap
         self.ts = time.monotonic()
         self.lock = asyncio.Lock()
 
@@ -134,7 +136,7 @@ class TokenRateLimiter:
             remaining = float(n)
             while remaining > 0:
                 now = time.monotonic()
-                self.tokens = min(self.rate, self.tokens + (now - self.ts) * self.rate)
+                self.tokens = min(self.cap, self.tokens + (now - self.ts) * self.rate)
                 self.ts = now
                 take = min(remaining, self.tokens)
                 if take > 0:
@@ -142,9 +144,9 @@ class TokenRateLimiter:
                     remaining -= take
                     if remaining <= 0:
                         return
-                need = min(remaining, self.rate)
+                need = min(remaining, self.cap)
                 if self.tokens < need:
-                    await asyncio.sleep(min(max((need - self.tokens) / self.rate, 0.001), 1.0))
+                    await asyncio.sleep(min(max((need - self.tokens) / self.rate, 0.0005), 1.0))
 
 
 def parse_addr(value: str, default_host="127.0.0.1", default_port=0):
