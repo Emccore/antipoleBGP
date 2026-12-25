@@ -28,7 +28,11 @@ db_path = str(tmp / "t.db")
 keys = tmp / "keys"
 
 # ---- 基础初始化 ----
-cfg = core.load_config(str(BASE / "config.yaml"))
+# 优先用示例配置（仓库自带、可复现）；本地无示例时退回 config.yaml
+cfg_file = BASE / "config.example.yaml"
+if not cfg_file.exists():
+    cfg_file = BASE / "config.yaml"
+cfg = core.load_config(str(cfg_file))
 cfg["_path"] = str(tmp / "config.yaml")
 cfg["db"]["path"] = db_path
 cfg["db"]["keys_dir"] = str(keys)
@@ -364,5 +368,20 @@ except RuntimeError as e:
 assert core.get_user(uid3)["egress_ip"] == before, "地址不得被改动"
 core.delete_user(uid3)
 print(f"  地址永久绑定 OK：{before}（轮换未启用，隧道用户轮换被拒）")
+
+print("== 15. 口令哈希（PBKDF2 加盐与旧哈希自动升级） ==")
+uid4 = core.next_user_id()
+core.add_user(uid4, "pwtest", core.internal_ip(uid4),
+              core.addr_for("tunnel", uid4), 1, "pub4", "priv4", "uuid4", 0, 0, "tunnel")
+core.update_user(uid4, password_hash=core._legacy_hash_password("OldPass123"))
+assert core.verify_password("OldPass123", core.get_user(uid4)["password_hash"])
+assert core.verify_and_upgrade_password(core.get_user(uid4), "OldPass123")
+upgraded = core.get_user(uid4)["password_hash"]
+assert upgraded.startswith("pbkdf2_sha256$"), upgraded
+assert core.verify_password("OldPass123", upgraded)
+assert not core.verify_password("WrongPass", upgraded)
+assert not core.verify_password("abc", "")
+core.delete_user(uid4)
+print("  PBKDF2 加盐存储与旧哈希登录升级 OK")
 
 print("\n== 全部通过 ==")

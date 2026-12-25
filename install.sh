@@ -262,15 +262,17 @@ gen_config() {
     done
     TOKEN="${ADMIN_TOKEN:-$(head -c 18 /dev/urandom | base64 | tr -d '/+=' | head -c 20)}"
     ALLOW="${ADMIN_ALLOW:-}"
-    ALLOW_LINE=$([ -n "$ALLOW" ] && printf 'admin_allow: ["%s" ]' "${ALLOW//,/\", \"}" || printf 'admin_allow: []')
+    ALLOW_LINE=$([ -n "$ALLOW" ] && printf 'admin_allow: ["%s" ]' "${ALLOW//,/\", \"}" || printf 'admin_allow: ["127.0.0.1", "::1"]')
 
     cat > "$CONF_DIR/config.yaml" <<EOF
 server:
-  host: "0.0.0.0"
+  host: "127.0.0.1"
   port: 9090
   admin_token: "$TOKEN"
   view_token: ""
   $ALLOW_LINE
+  tls_cert: ""
+  tls_key: ""
   register_enabled: false
   register_port: 18290
 network:
@@ -343,7 +345,7 @@ db:
 EOF
     chmod 600 "$CONF_DIR/config.yaml"   # 配置文件包含管理令牌，权限收紧为 600
     echo "    管理 API Token: $TOKEN   （记录保存后，亦可修改 $CONF_DIR/config.yaml）"
-    echo "    管理 API 白名单: ${ALLOW:-未设置（建议在配置中补充）}"
+    echo "    管理 API 白名单: ${ALLOW:-仅回环（远程管理请设置 ADMIN_ALLOW 并改 host）}"
 }
 
 # ---------- 7. 注册系统服务 ----------

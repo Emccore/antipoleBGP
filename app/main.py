@@ -11,6 +11,7 @@ import os
 import shutil
 import signal
 import sqlite3
+import ssl
 import sys
 from pathlib import Path
 
@@ -215,13 +216,29 @@ async def run(cfg):
             signal.SIGHUP,
             lambda: spawn(_hup_safe("SIGHUP 热载", edge.reload)))
 
+    admin_host = (cfg["server"].get("host") or "127.0.0.1").strip()
+    allow = [str(x).strip() for x in (cfg["server"].get("admin_allow") or [])
+             if str(x).strip()]
+    # 非回环监听必须显式提供来源白名单，否则回退回环，避免管理面裸露在公网
+    if admin_host not in ("127.0.0.1", "::1", "localhost") and not allow:
+        print("[admin] 管理面非回环监听但未配置 server.admin_allow，已回退 127.0.0.1")
+        admin_host = "127.0.0.1"
+    admin_ssl = None
+    tls_cert = (cfg["server"].get("tls_cert") or "").strip()
+    tls_key = (cfg["server"].get("tls_key") or "").strip()
+    if tls_cert and tls_key:
+        admin_ssl = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        admin_ssl.minimum_version = ssl.TLSVersion.TLSv1_2
+        admin_ssl.load_cert_chain(tls_cert, tls_key)
+
     app = webmod.make_app()
     runner = web.AppRunner(app)
     await runner.setup()
-    await web.TCPSite(runner, cfg["server"]["host"],
-                      int(cfg["server"]["port"])).start()
-    print(f"管理 API http://{cfg['server']['host']}:{cfg['server']['port']}"
-          f" 白名单: {cfg['server'].get('admin_allow') or '不限制'}")
+    await web.TCPSite(runner, admin_host,
+                      int(cfg["server"]["port"]), ssl_context=admin_ssl).start()
+    scheme = "https" if admin_ssl else "http"
+    print(f"管理 API {scheme}://{admin_host}:{cfg['server']['port']}"
+          f" 白名单: {', '.join(allow) or '仅回环'}")
 
     reg_runner = None
     if cfg["server"].get("register_enabled"):

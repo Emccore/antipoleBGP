@@ -1,11 +1,13 @@
 # antipoleBGP 配置示例：复制为 config.yaml 后按注释修改
 #   cp config.example.yaml config.yaml && chmod 600 config.yaml
 server:
-  host: "::"                     # 管理 API 监听（:: = 双栈；建议配合 admin_allow 限制来源）
+  host: "127.0.0.1"              # 管理 API 默认仅回环可达；远程管理须显式配置 admin_allow 后再改监听地址
   port: 9090
   admin_token: "change-me"       # 部署后必须改成随机串（管理 API 认证用）
   view_token: ""
-  admin_allow: ["127.0.0.1"]     # 10/13 运行日志
+  admin_allow: ["127.0.0.1", "::1"]  # 来源白名单（支持单个 IP 或 CIDR），留空仅回环可用
+  tls_cert: ""                   # 可选：管理面 HTTPS 证书路径（与 tls_key 同时配置生效）
+  tls_key: ""
   register_enabled: false
   register_port: 18290
 
@@ -44,6 +46,8 @@ tunnel:
   relay_port: 18282
   relay_stat_file: logs/relay-stats.log
   idle_timeout: 300
+  min_port: 1
+  deny_ports: [53, 179, 18281, 18282]   # 敏感端口与隧道自身端口禁止映射
 
 rotation:
   enabled: false

@@ -17,7 +17,8 @@ set -euo pipefail
 # 仓库原始文件地址前缀（fork 后改这一行，或用 ANTIPOLE_RAW 覆盖）
 RAW=${ANTIPOLE_RAW:-https://raw.githubusercontent.com/Emccore/antipoleBGP/main}
 LIB_DIR=/usr/local/lib/antipole-c
-BIN=/usr/local/bin/antipole-c
+BIN=/usr/local/bin/antipole
+LEGACY_BIN=/usr/local/bin/antipole-c
 CONF_DIR=/etc/antipole-c
 
 c_grn=$'\033[32m'; c_ylw=$'\033[33m'; c_red=$'\033[31m'; c_dim=$'\033[2m'; c_off=$'\033[0m'
@@ -91,15 +92,15 @@ ok "系统: $OS $(uname -m)$([ "$HAS_SYSTEMD" = 1 ] && echo '（systemd，开机
 if [ "$UNINSTALL" = 1 ]; then
     step "卸载"
     if [ "$HAS_SYSTEMD" = 1 ]; then
-        for unit in /etc/systemd/system/antipole-c@*.service; do
+        for unit in /etc/systemd/system/antipole@*.service /etc/systemd/system/antipole-c@*.service; do
             [ -e "$unit" ] || continue
             systemctl disable --now "$(basename "$unit" .service)" >/dev/null 2>&1 || true
         done
-        rm -f /etc/systemd/system/antipole-c@.service
+        rm -f /etc/systemd/system/antipole@.service /etc/systemd/system/antipole-c@.service
         systemctl daemon-reload || true
     fi
     pkill -f "$LIB_DIR/antipole-tunnel.py" 2>/dev/null || true
-    rm -rf "$LIB_DIR" "$BIN" "$CONF_DIR"
+    rm -rf "$LIB_DIR" "$BIN" "$LEGACY_BIN" "$CONF_DIR"
     ok "已卸载（配置与证书已一并删除）"
     exit 0
 fi
@@ -135,9 +136,10 @@ step "安装到 $LIB_DIR"
 install -d -m 0755 "$LIB_DIR"
 install -m 0755 "$TMP/antipole-tunnel.py" "$LIB_DIR/antipole-tunnel.py"
 install -m 0755 "$TMP/antipole-c" "$BIN"
+ln -sf "$BIN" "$LEGACY_BIN"           # 兼容旧命令名 antipole-c
 mkdir -p "$CONF_DIR" && chmod 700 "$CONF_DIR"
 "$BIN" install "$TMP/antipole-tunnel.py" >/dev/null
-ok "命令已就位：antipole-c"
+ok "命令已就位：antipole（旧名 antipole-c 保留兼容）"
 
 # ---------------- 建连接 ----------------
 ask() {   # ask <提示> <默认值>：无终端（如 CI）时直接取默认值
@@ -159,9 +161,9 @@ if [ -z "$TOKEN" ]; then
     [ -n "$TOKEN" ] || die "令牌不能为空"
 fi
 if [ ${#MAPS[@]} -eq 0 ]; then
-    raw=$(ask "要映射的本机端口（多个用空格或逗号分隔，如 8080 9000)" "")
-    [ -n "$raw" ] || die "至少需要一个端口"
-    IFS=$' ,\t' read -r -a MAPS <<< "$raw"
+    raw=$(ask "要映射的本机端口（空格或逗号分隔；回车用默认 22 80 443 8080 8443，53 等敏感端口不默认映射）" "")
+    [ -n "$raw" ] && IFS=$' ,\t' read -r -a MAPS <<< "$raw"
+    [ ${#MAPS[@]} -gt 0 ] || MAPS=(22 80 443 8080 8443)
 fi
 
 case "$NAME" in
@@ -180,9 +182,9 @@ step "建立连接「$NAME」"
 printf '\n'
 ok "安装完成，隧道已在后台常驻（断线自动重连、开机自启）"
 printf '%s\n' \
-"  查看状态   antipole-c status $NAME" \
-"  查看日志   antipole-c log $NAME 50" \
-"  停止/启动  antipole-c stop $NAME  /  antipole-c start $NAME" \
-"  申请证书   antipole-c cert $NAME www.example.com" \
-"  全部连接   antipole-c list" \
+"  查看状态   antipole status $NAME" \
+"  查看日志   antipole log $NAME 50" \
+"  停止/启动  antipole stop $NAME  /  antipole start $NAME" \
+"  申请证书   antipole cert $NAME www.example.com" \
+"  全部连接   antipole list" \
 "  卸载       sudo bash install-client.sh --uninstall"

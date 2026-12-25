@@ -96,13 +96,18 @@ tools/
   antipole-tunnel.py       隧道客户端（跨平台单文件，Windows / Linux / macOS）
   antipole-tunnel-gui.py   Windows 图形客户端源码（PyInstaller 打包为 exe）
   antipole-tunnel.bat      Windows 命令行启动器（自动挑选 Python 3）
-  antipole-c               Linux 客户端管理脚本（systemd 托管多连接）
+  antipole-c               Linux 客户端管理脚本源文件（安装为 antipole 命令，systemd 单元 antipole@）
   build-win-exe.bat        打包 exe 的脚本
+dns/
+  dnsctl.py               DNS 网关管理程序（渲染 / 拨测 / 证书 / 广告拦截 / 限速）
+  dns.example.yaml        DNS 配置示例
+  install-dns.sh          DNS 组件安装脚本
 bin/
   antipole-relay          数据面中继二进制（可选，自行编译放入；缺失时用 Python 数据面）
 dist/
   antipole-tunnel.exe      Windows 图形客户端（单文件，双击即用；二进制由 Releases 分发，不入库）
 .github/workflows/
+  ci.yml                  推送与 PR 自动执行 Python 自检、Go 构建检查与 ShellCheck
   build-client.yml        打 tag 时在 GitHub 机器上打包 exe 并挂到 Release 资产
 deploy/
   deploy.sh            部署入口
@@ -190,8 +195,10 @@ bash deploy/firewall.sh
 | 段落        | 关键项                                         | 说明                      |
 | --------- | ------------------------------------------- | ----------------------- |
 | `server`  | `admin_token` / `view_token`                | 管理令牌（全权）/ 只读令牌          |
-| `server`  | `admin_allow`                               | 管理 API 来源白名单，留空不限制      |
-| `server`  | `register_enabled` / `register_port`        | 自助注册开关与端口（默认 18290）     |
+| `server`  | `host`                                      | 管理 API 监听地址（默认 `127.0.0.1` 仅回环；非回环监听未配白名单会自动回退） |
+| `server`  | `admin_allow`                               | 管理 API 来源白名单（IP 或 CIDR），留空仅回环可用 |
+| `server`  | `tls_cert` / `tls_key`                      | 可选管理面 HTTPS 证书与私钥，同时配置后管理员 API 走 TLS |
+| `server`  | `register_enabled` / `register_port`        | 自助注册开关与端口（默认关闭）     |
 | `network` | `prefix`                                    | 已广播前缀（自动归一化）            |
 | `network` | `ranges`                                    | 命名网段 `{名称: 前缀}`，用于多业务分段 |
 | `network` | `tunnel_range`                              | 隧道专属网段，留空自动取主前缀最后一个 /56 |
@@ -199,7 +206,7 @@ bash deploy/firewall.sh
 | `tunnel`  | `enabled` / `port`                          | 隧道开关与客户端控制端口（默认 18281）  |
 | `tunnel`  | `bind`                                      | 监听基址，留空表示绑定用户静态地址       |
 | `tunnel`  | `listen`                                    | 控制面/数据面监听地址（留空 = 本机业务地址；`::` = 全地址通配，逗号分隔多地址） |
-| `tunnel`  | `min_port` / `deny_ports`                   | 可选收紧项：特权端口下限（默认 1 = 不限制）与保留端口清单（默认空 = 全开） |
+| `tunnel`  | `min_port` / `deny_ports`                   | 端口收紧项：特权端口下限（默认 1）与保留端口清单（默认 53、179、18281、18282，敏感端口默认关闭） |
 | `tunnel`  | `sni` / `cert` / `key`                      | TLS 包裹参数（国内网络建议启用）      |
 | `tunnel`  | `max_conns_per_user` / `conn_rate_per_user` | 单用户并发与新建连接速率上限          |
 | `tunnel`  | `frame_max` / `idle_timeout`                | 单帧上限（仅长度保护）与空闲回收         |
@@ -395,8 +402,10 @@ SYN，表现为连接一直超时。由于每个用户独占自己的 /128、彼
 ### 7.4 客户端部署（用户主机）
 
 客户端为单文件脚本，**Windows / Linux / macOS 通用，仅需 Python 3.8+，无第三方依赖**。
-Windows 另提供图形界面版（`dist\antipole-tunnel.exe`，从 Releases 下载或本机打包；填接入地址与 UserID，连接后直接显示取到的
-公网地址）；Linux 用 `tools/antipole-c` 统一管理（systemd 常驻，见 7.8）。
+Windows 另提供 PyQt5 图形客户端（`dist\antipole-tunnel.exe`，从 Releases 下载或本机打包）：橘白天蓝磨砂主题，
+包含登录、登录中、主页面、DNS 与证书、端口映射、接入网络、设置、运行状态与清洗拓扑界面；填接入地址与 UserID 后
+连接即显示公网地址与实时速率，默认映射 22 80 443 8080 8443，53 等敏感端口默认关闭；关闭窗口最小化到托盘继续转发。
+Linux 用 `antipole` 命令统一管理（源文件 `tools/antipole-c`，systemd 常驻，见 7.8）。
 
 ```bash
 # Windows（命令行或双击 tools\antipole-tunnel.bat）
@@ -499,7 +508,7 @@ antipole tunnel limit alice 0 0         # 解除限制
 ```bash
 python3 tools/antipole-tunnel.py --server [2600:1:2:ff00::1]:18281 \
     --token <用户Token> --cert www.example.com --cert-dir ./certs
-# Linux 客户端管理脚本同样支持：antipole-c cert <连接名> www.example.com
+# Linux 客户端管理脚本同样支持：antipole cert <连接名> www.example.com
 ```
 
 执行流程：客户端请求签发 → 服务端校验域名确实解析到本账号静态地址（防止被当作公共证书代理）→
@@ -533,7 +542,7 @@ python3 tools/antipole-tunnel.py --cert-status --cert-dir ./certs
 ```
 
 Windows 图形客户端勾选「证书自动续期」并填好域名即可，证书统一落在 exe 同目录的 `certs\`。
-Linux 用 `antipole-c` 时见 7.8（`add --cert-domain`、`renew`、`status` 均可查/触发续期）。
+Linux 用 `antipole` 时见 7.8（`add --cert-domain`、`renew`、`status` 均可查/触发续期）。
 
 ### 7.7 国内网络适配
 
@@ -551,7 +560,7 @@ tunnel:
 
 TLS 启用后服务端自动以 TLS 监听控制端口，客户端无需额外参数即可连接（SNI 与证书域名一致）。
 
-### 7.8 客户端管理（Linux `antipole-c` / Windows 安装脚本）
+### 7.8 客户端管理（Linux `antipole` / Windows 安装脚本）
 
 Linux 上用一个脚本管理多条隧道连接，背后交给 systemd 常驻（无 systemd 时退回 nohup 后台）。
 
@@ -571,27 +580,31 @@ irm https://raw.githubusercontent.com/Emccore/antipoleBGP/main/tools/install-cli
 
 Windows 也可以直接下载单文件客户端：<https://github.com/Emccore/antipoleBGP/releases/latest/download/antipole-tunnel.exe>
 （同名 `.sha256` 一并提供，安装脚本会自动比对）。打 tag（如 `v3.21.0`）时 GitHub Actions 自动打包新 exe 并上传到对应 Release，
-本地网络无需上传二进制；需要自定义版本时用 `tools/build-win-exe.bat` 在本机打包。
+本地网络无需上传二进制；需要自定义版本时先 `pip install -r tools/requirements-client.txt`，再用 `tools/build-win-exe.bat` 在本机打包。
 
 装完会打印常用命令（状态 / 日志 / 停止 / 申请证书 / 卸载）。
 
 手动安装与多连接管理：
 
 ```bash
-sudo install -m 755 tools/antipole-c /usr/local/bin/antipole-c
-sudo antipole-c install                                  # 安装客户端与 systemd 模板
-sudo antipole-c add web --server [2600:1:2:ff00::1]:18281 \
-        --token <用户Token> --map 80 --map 443           # 创建并启动连接
-sudo antipole-c add web --server [2600:1:2:ff00::1]:18281 \
-        --token <用户Token> --map 443 --cert-domain www.example.com \
-        --cert-renew-days 30                             # 同时开启证书自动续期
-sudo antipole-c list                                     # 列出全部连接与运行状态
-sudo antipole-c status web                               # 状态摘要（含证书剩余天数与最近日志）
-sudo antipole-c log web 50                               # 查看日志
-sudo antipole-c cert web www.example.com                 # 一键申请证书并开启自动续期
-sudo antipole-c renew web                                # 立即检查证书，临近过期则触发重签
-sudo antipole-c restart web / del web                    # 重启 / 删除
+sudo install -m 755 tools/antipole-c /usr/local/bin/antipole
+sudo ln -sf /usr/local/bin/antipole /usr/local/bin/antipole-c  # 兼容旧命令名
+sudo antipole install                                    # 安装客户端与 systemd 模板
+sudo antipole add web --server [2600:1:2:ff00::1]:18281 \
+        --token <用户Token>                              # 默认映射 22 80 443 8080 8443
+sudo antipole add web --server [2600:1:2:ff00::1]:18281 \
+        --token <用户Token> --map 443 --map 8080 --cert-domain www.example.com \
+        --cert-renew-days 30                             # 自定义端口并开启证书自动续期
+sudo antipole list                                       # 列出全部连接与运行状态
+sudo antipole status web                                 # 状态摘要（含证书剩余天数与最近日志）
+sudo antipole log web 50                                 # 查看日志
+sudo antipole cert web www.example.com                   # 一键申请证书并开启自动续期
+sudo antipole renew web                                  # 立即检查证书，临近过期则触发重签
+sudo antipole restart web / del web                      # 重启 / 删除
 ```
+
+默认映射常用端口（22、80、443、8080、8443）；53、179 及隧道自身端口等敏感端口默认不映射，
+需要时显式 `--map` 指定。systemd 单元统一为 `antipole@<连接名>.service`。
 
 配置位于 `/etc/antipole-c/<名称>.ini`（权限 600），证书落地在 `/etc/antipole-c/<名称>/`。
 常驻客户端每 12 小时自检一次证书有效期，低于阈值时经当前会话自动重签，无需人工干预。
@@ -659,7 +672,10 @@ systemctl restart antipole
 | 措施    | 说明                                             |
 | ----- | ---------------------------------------------- |
 | 令牌分权  | `admin_token` 全权，`view_token` 只读；恒定时间比较，防时序侧信道 |
-| 来源白名单 | `admin_allow` 限定管理面来源，本机地址始终放行                 |
+| 来源白名单 | `admin_allow` 限定管理面来源（支持 CIDR），留空仅回环可用；非回环监听未配白名单会自动回退 `127.0.0.1` |
+| 管理面 TLS | 配置 `server.tls_cert` 与 `server.tls_key` 后管理 API 走 HTTPS（TLS 1.2 及以上） |
+| 口令存储  | 注册口令使用 PBKDF2-HMAC-SHA256（26 万次迭代）加每用户随机盐；旧版单次 SHA-256 在成功登录后自动升级 |
+| 私钥权限  | 密钥目录 700、私钥文件 600；进程 umask 077                          |
 | 认证封禁  | 认证失败达阈值后按来源 IP 临时封禁，封禁期内即使令牌正确也一律拒绝            |
 | 请求延迟  | 隧道控制面握手或令牌校验失败时插入延迟，抬高暴力枚举的时间成本                |
 | 输入校验  | 用户名与域名白名单正则；注册密码长度下限                           |
@@ -795,6 +811,7 @@ scrape_configs:
 
 | 版本   | 说明                                                                                                                                                                                                                                                                                                                                                                                 |
 | ---- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| V3.23 | 评审整改与 Windows 客户端界面落地：① Windows 客户端改为 PyQt5 图形界面（橘白天蓝磨砂主题，含登录、登录中、主页面、DNS 与证书、端口映射、接入网络、设置、运行状态与清洗拓扑），连接、映射、证书申请续期与托盘常驻能力保留并接入实时状态；② 安全：口令改 PBKDF2-HMAC-SHA256（26 万次迭代加每用户随机盐，旧版哈希登录后自动升级），管理面默认 `127.0.0.1`、强制白名单（留空仅回环）、可选 TLS，密钥目录 700 与私钥 600 收紧；③ DNS 新增 `cn_suffix`（`.cn` 与 `.com.cn` 固定走国内 Ali/Tencent 上游）；④ 客户端统一 `antipole` 命令与 `antipole@.service` 单元，默认映射 22 80 443 8080 8443，服务端 `deny_ports` 默认 53、179、18281、18282；⑤ 工程：补 MIT LICENSE 与 `tools/requirements-client.txt`，新增 CI 工作流，锁定 aiohttp、PyYAML、PyQt5 与 PyInstaller 版本，新增口令哈希自检用例 |
 | V3.22 | DNS 系统程序化（`dns/`，antipole-dns）：把服务器上手工维护的「mosdns 分流递归 + unbound(WG dns64) + DoT 证书 + 监听」整套收敛为一个可管理程序 `dnsctl`——① 配置即代码：`dns.yaml` 单一事实来源，`render` 预览 diff / `apply` 备份后落盘并热重载，渲染器与原手工调优版逐行回归语义等价（unbound 0 差异，mosdns 仅注释/IPv6 规范化/新表路径差异），无缝接管现网；② `doctor` 全量自检（服务/端口/DoT 证书剩余天数/国内外上游拨测/端到端解析），内置零依赖裸 DNS 客户端（UDP/TCP/DoT）供 `test` 命令手动查询；③ **国内分流表 7 行 → 110,146 条**（`geosite update` 一键拉取 Loyalsoldier direct-list 并热重载，此前大量国内域名错误走国外加密上游）；④ 广告拦截 `blocklist update`（StevenBlack 表 + black_hole 插件，默认关）；⑤ `install-dns.sh` 一键安装（依赖/mosdns 二进制/程序/配置/systemd 单元/自检）。实测：doctor 15 通过 0 异常、qq.com 走国内 12ms、mosdns RSS 27MB（11 万条表+缓存，上限 256M） |
 | V3.21 | 开源发布与一键安装：① 源码推送至 `Emccore/antipoleBGP`（配置与二进制不入库，防密钥泄漏、绕开本地上传体积限制）；② `tools/install-client.sh` ——Linux/macOS 一条命令装完即问答建连接（自动装 python3、写入 systemd 模板、开机自启，支持 `--server/--token/--map/--cert-domain` 非交互直连与 `--uninstall`）；③ `tools/install-client.ps1` ——Windows 一条命令装图形客户端：从 Release 下载、SHA256 比对、去网络标记、建桌面快捷方式、`-Uninstall` 卸载；④ `.github/workflows/build-client.yml` ——打 tag（如 `v3.21.0`）即在 GitHub 机器上打包 exe 并上传 Release 资产（含 `.sha256`），本地网络无需上传 11MB 二进制；⑤ README 增补客户端安装段与 Release 分发说明 |
 | V3.20 | 代理伪装强化：① Reality 入站 **80 → 443**——在明文 HTTP 端口上跑 TLS 流量是 DPI 一眼可辨的特征，迁移后与 dest 真实站点（apple.com 的 443）完全对齐，非授权探测者拿到的就是 Apple EV 证书（实测 `openssl s_client` 返回 `CN=www.apple.com` / Apple Public EV CA）；链接端口自动跟随为 `vless.example.net:443`；② **80 端口改为真实网站**（mc 伪装站点公网化）——接入地址 80 常驻 MC 首页（实测 200 / 557KB），"443 有 apple.com TLS + 80 有真实网站"组合成正常服务器画像，空端口/拒绝响应本身反倒是特征；③ 去掉 Reality 下无意义的 `fallbacks` 生成（Reality 非授权流量直接代理 dest，fallbacks 纯属多余配置特征）；④ 提醒：客户端链接端口需更新为 443 |

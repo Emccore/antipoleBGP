@@ -1,26 +1,30 @@
 #!/usr/bin/env bash
 # antipoleBGP 隧道客户端管理脚本（Linux）
 #
-# 每个连接一份配置文件，交给 systemd 常驻托管（无 systemd 时退回 nohup 后台）。
+# 统一由 antipole 命令与 systemd 单元 antipole@<连接名>.service 管理；
+# 每个连接一份配置文件，无 systemd 时退回 nohup 后台。
 #
-#   antipole-c install                    安装/更新客户端与 systemd 模板
-#   antipole-c add <名称> --server <地址:端口> --token <令牌> [--map <端口>]...
+#   antipole install                      安装/更新客户端与 systemd 模板
+#   antipole add <名称> --server <地址:端口> --token <令牌> [--map <端口>]...
 #                       [--cert-domain <域名>] [--cert-renew-days <天数>]
-#   antipole-c del <名称>                 删除连接（含配置与证书）
-#   antipole-c list                       列出全部连接与运行状态
-#   antipole-c start|stop|restart <名称>
-#   antipole-c status <名称>              查看状态摘要（含证书剩余天数）
-#   antipole-c log <名称> [行数]          查看最近日志
-#   antipole-c cert <名称> <域名>         一键申请 HTTPS 证书并开启自动续期
-#   antipole-c renew <名称>               立即检查证书，临近过期则触发重签
-#   antipole-c doctor                     环境自检
+#   antipole del <名称>                   删除连接（含配置与证书）
+#   antipole list                         列出全部连接与运行状态
+#   antipole start|stop|restart <名称>
+#   antipole status <名称>                查看状态摘要（含证书剩余天数）
+#   antipole log <名称> [行数]            查看最近日志
+#   antipole cert <名称> <域名>           一键申请 HTTPS 证书并开启自动续期
+#   antipole renew <名称>                 立即检查证书，临近过期则触发重签
+#   antipole doctor                       环境自检
 #
+# 未指定 --map 时默认映射常用端口（22 80 443 8080 8443）；53、179 及隧道自身
+# 端口等敏感端口默认不映射，需要时显式 --map 指定。
 set -uo pipefail
 
 CONF_DIR=${ANTIPOLE_C_DIR:-/etc/antipole-c}
 LIB_DIR=/usr/local/lib/antipole-c
 CLIENT="$LIB_DIR/antipole-tunnel.py"
-UNIT=/etc/systemd/system/antipole-c@.service
+UNIT=/etc/systemd/system/antipole@.service
+DEFAULT_MAPS=(22 80 443 8080 8443)
 PY=$(command -v python3 || command -v python)
 
 c_red=$'\033[31m'; c_grn=$'\033[32m'; c_ylw=$'\033[33m'; c_off=$'\033[0m'
@@ -29,10 +33,10 @@ ok()   { printf '%s✓%s %s\n' "$c_grn" "$c_off" "$*"; }
 warn() { printf '%s!%s %s\n' "$c_ylw" "$c_off" "$*"; }
 die()  { printf '%s✗%s %s\n' "$c_red" "$c_off" "$*" >&2; exit 1; }
 
-need_root() { [ "$(id -u)" = "0" ] || die "需要 root 权限（sudo antipole-c ...）"; }
+need_root() { [ "$(id -u)" = "0" ] || die "需要 root 权限（sudo antipole ...）"; }
 need_py()   { [ -n "$PY" ] || die "未找到 python3，请先安装：apt install python3"; }
 
-unit_active() { systemctl is-active --quiet "antipole-c@$1" 2>/dev/null; }
+unit_active() { systemctl is-active --quiet "antipole@$1" 2>/dev/null; }
 has_systemd() { command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; }
 
 conf_path() { echo "$CONF_DIR/$1.ini"; }
@@ -83,7 +87,7 @@ cmd_install() {
             [ -f "$cand" ] && { src=$cand; break; }
         done
     fi
-    [ -n "$src" ] && [ -f "$src" ] || die "未找到客户端脚本，请指定：antipole-c install /路径/antipole-tunnel.py"
+    [ -n "$src" ] && [ -f "$src" ] || die "未找到客户端脚本，请指定：antipole install /路径/antipole-tunnel.py"
     install -m 0755 "$src" "$CLIENT"
     ok "客户端已安装 $CLIENT"
 
@@ -118,7 +122,7 @@ EOF
 cmd_add() {
     need_root
     local name=${1:-}; shift || true
-    [ -n "$name" ] || die "用法：antipole-c add <名称> --server <地址:端口> --token <令牌> --map <端口>"
+    [ -n "$name" ] || die "用法：antipole add <名称> --server <地址:端口> --token <令牌> --map <端口>"
     [ "$name" = "${name//[^A-Za-z0-9._-]/}" ] || die "名称只允许字母数字与 . _ -"
     local server="" token="" retry=5 ping=15 stats=10
     local cert_domain="" cert_renew_days=30
@@ -138,7 +142,8 @@ cmd_add() {
     done
     [ -n "$server" ] || die "缺少 --server（如 [2600:1:2:ff00::1]:18281）"
     [ -n "$token" ]  || die "缺少 --token"
-    [ ${#maps[@]} -gt 0 ] || die "至少需要一个 --map 本地端口"
+    # 未指定 --map 时写入默认常用端口；53 等敏感端口不在默认集合内
+    [ ${#maps[@]} -gt 0 ] || maps=("${DEFAULT_MAPS[@]}")
 
     mkdir -p "$CONF_DIR" "$CONF_DIR/$name" && chmod 700 "$CONF_DIR" "$CONF_DIR/$name"
     local conf; conf=$(conf_path "$name")
@@ -161,9 +166,9 @@ cmd_add() {
     [ -n "$cert_domain" ] && ok "已开启证书自动续期 $cert_domain（剩余不足 $cert_renew_days 天自动重签）"
 
     if has_systemd; then
-        systemctl enable --now "antipole-c@$name" >/dev/null 2>&1 \
-            || die "启动失败，查看：antipole-c log $name"
-        ok "服务已启动 antipole-c@$name（开机自启）"
+        systemctl enable --now "antipole@$name" >/dev/null 2>&1 \
+            || die "启动失败，查看：antipole log $name"
+        ok "服务已启动 antipole@$name（开机自启）"
     else
         nohup "$PY" "$CLIENT" --config "$conf" >> "$CONF_DIR/$name/client.log" 2>&1 &
         echo $! > "$CONF_DIR/$name/pid"
@@ -174,10 +179,10 @@ cmd_add() {
 
 cmd_del() {
     need_root
-    local name=${1:-}; [ -n "$name" ] || die "用法：antipole-c del <名称>"
+    local name=${1:-}; [ -n "$name" ] || die "用法：antipole del <名称>"
     cmd_stop "$name" >/dev/null 2>&1
     if has_systemd; then
-        systemctl disable "antipole-c@$name" >/dev/null 2>&1
+        systemctl disable "antipole@$name" >/dev/null 2>&1
     fi
     rm -rf "$CONF_DIR/$name.ini" "$CONF_DIR/$name"
     ok "已删除连接 $name"
@@ -187,10 +192,10 @@ cmd_del() {
 
 cmd_start() {
     need_root
-    local name=${1:-}; [ -n "$name" ] || die "用法：antipole-c start <名称>"
+    local name=${1:-}; [ -n "$name" ] || die "用法：antipole start <名称>"
     [ -f "$(conf_path "$name")" ] || die "连接不存在：$name"
     if has_systemd; then
-        systemctl start "antipole-c@$name" && ok "已启动 $name"
+        systemctl start "antipole@$name" && ok "已启动 $name"
     else
         nohup "$PY" "$CLIENT" --config "$(conf_path "$name")" \
             >> "$CONF_DIR/$name/client.log" 2>&1 &
@@ -200,9 +205,9 @@ cmd_start() {
 
 cmd_stop() {
     need_root
-    local name=${1:-}; [ -n "$name" ] || die "用法：antipole-c stop <名称>"
+    local name=${1:-}; [ -n "$name" ] || die "用法：antipole stop <名称>"
     if has_systemd; then
-        systemctl stop "antipole-c@$name" 2>/dev/null && ok "已停止 $name"
+        systemctl stop "antipole@$name" 2>/dev/null && ok "已停止 $name"
     else
         [ -f "$CONF_DIR/$name/pid" ] && kill "$(cat "$CONF_DIR/$name/pid")" 2>/dev/null \
             && rm -f "$CONF_DIR/$name/pid" && ok "已停止 $name"
@@ -212,7 +217,7 @@ cmd_stop() {
 cmd_restart() { cmd_stop "$1"; sleep 1; cmd_start "$1"; }
 
 cmd_list() {
-    [ -d "$CONF_DIR" ] || { warn "还没有任何连接，先执行 antipole-c add ..."; return 0; }
+    [ -d "$CONF_DIR" ] || { warn "还没有任何连接，先执行 antipole add ..."; return 0; }
     printf '%-14s %-34s %-10s %s\n' 名称 接入地址 状态 映射
     local found=0
     for conf in "$CONF_DIR"/*.ini; do
@@ -230,11 +235,11 @@ cmd_list() {
         fi
         printf '%-14s %-34s %-10s %s\n' "$name" "$server" "$state" "$maps"
     done
-    [ "$found" = 1 ] || warn "还没有任何连接，先执行 antipole-c add ..."
+    [ "$found" = 1 ] || warn "还没有任何连接，先执行 antipole add ..."
 }
 
 cmd_status() {
-    local name=${1:-}; [ -n "$name" ] || die "用法：antipole-c status <名称>"
+    local name=${1:-}; [ -n "$name" ] || die "用法：antipole status <名称>"
     local conf; conf=$(conf_path "$name")
     [ -f "$conf" ] || die "连接不存在：$name"
     say "连接     : $name"
@@ -242,8 +247,8 @@ cmd_status() {
     say "接入地址 : $(sed -n 's/^server *= *//p' "$conf" | head -1)"
     say "映射端口 : $(sed -n 's/^map *= *//p' "$conf" | tr '\n' ' ')"
     if has_systemd; then
-        say "服务状态 : $(systemctl is-active "antipole-c@$name" 2>/dev/null)"
-        systemctl show -p MainPID --value "antipole-c@$name" 2>/dev/null \
+        say "服务状态 : $(systemctl is-active "antipole@$name" 2>/dev/null)"
+        systemctl show -p MainPID --value "antipole@$name" 2>/dev/null \
             | awk '{ if ($1 != "0") print "进程号   : " $1 }'
     fi
     [ -f "$CONF_DIR/$name/tls.crt" ] && say "证书     : $CONF_DIR/$name/tls.crt"
@@ -256,9 +261,9 @@ cmd_status() {
 
 cmd_log() {
     local name=${1:-}; local lines=${2:-40}
-    [ -n "$name" ] || die "用法：antipole-c log <名称> [行数]"
+    [ -n "$name" ] || die "用法：antipole log <名称> [行数]"
     if has_systemd; then
-        journalctl -u "antipole-c@$name" -n "$lines" --no-pager 2>/dev/null
+        journalctl -u "antipole@$name" -n "$lines" --no-pager 2>/dev/null
     else
         tail -n "$lines" "$CONF_DIR/$name/client.log" 2>/dev/null
     fi
@@ -269,13 +274,13 @@ cmd_log() {
 cmd_cert() {
     need_root
     local name=${1:-} domain=${2:-}
-    [ -n "$name" ] && [ -n "$domain" ] || die "用法：antipole-c cert <名称> <域名>"
+    [ -n "$name" ] && [ -n "$domain" ] || die "用法：antipole cert <名称> <域名>"
     local conf; conf=$(conf_path "$name")
     [ -f "$conf" ] || die "连接不存在：$name"
     local server token was_running=0
     server=$(conf_get "$name" server)
     token=$(conf_get "$name" token)
-    say "提示：请先把 $domain 的 AAAA 记录指向本账号的隧道静态地址（antipole-c status 中可见）"
+    say "提示：请先把 $domain 的 AAAA 记录指向本账号的隧道静态地址（antipole status 中可见）"
 
     # 同一账号只允许一条会话，申请期间先让常驻服务退出，避免握手被判重复
     if has_systemd && unit_active "$name"; then
@@ -299,11 +304,11 @@ cmd_cert() {
 
 cmd_renew() {
     need_root
-    local name=${1:-}; [ -n "$name" ] || die "用法：antipole-c renew <名称>"
+    local name=${1:-}; [ -n "$name" ] || die "用法：antipole renew <名称>"
     local conf; conf=$(conf_path "$name")
     [ -f "$conf" ] || die "连接不存在：$name"
     local domain; domain=$(conf_get "$name" cert_domain)
-    [ -n "$domain" ] || die "该连接未开启自动续期，请执行：antipole-c cert $name <域名>"
+    [ -n "$domain" ] || die "该连接未开启自动续期，请执行：antipole cert $name <域名>"
 
     local dir rc
     dir=$(cert_dir_of "$name")
@@ -312,11 +317,11 @@ cmd_renew() {
     rc=$?
     case "$rc" in
         0) ok "证书仍在有效期内（$(cert_summary "$name")），无需续期"; return 0 ;;
-        1) die "本地还没有证书，请先执行：antipole-c cert $name $domain" ;;
+        1) die "本地还没有证书，请先执行：antipole cert $name $domain" ;;
     esac
     # 重启即触发常驻客户端立即检查并重签（客户端启动时先检查再进入 12 小时轮询）
     cmd_restart "$name"
-    ok "已触发证书续期，稍后查看：antipole-c log $name"
+    ok "已触发证书续期，稍后查看：antipole log $name"
 }
 
 # ---------- doctor ----------
@@ -335,7 +340,7 @@ cmd_doctor() {
 }
 
 usage() {
-    sed -n '3,17p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '3,20p' "$0" | sed 's/^# \{0,1\}//'
 }
 
 main() {
@@ -354,7 +359,7 @@ main() {
         renew)   cmd_renew "$@" ;;
         doctor)  cmd_doctor ;;
         help|-h|--help) usage ;;
-        *) die "未知命令：$cmd（antipole-c help 查看用法）" ;;
+        *) die "未知命令：$cmd（antipole help 查看用法）" ;;
     esac
 }
 

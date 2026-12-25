@@ -64,6 +64,10 @@ def _q(s):
     return f'"{s}"'
 
 
+def _cn_suffix_path(cfg):
+    return cfg.get("cn_suffix") or "/etc/antipole-dns/cn_suffix.txt"
+
+
 def render_mosdns(cfg):
     up = cfg.get("upstreams", {})
     dom = up.get("domestic", [])
@@ -86,6 +90,12 @@ def render_mosdns(cfg):
     A("    args:")
     A("      files:")
     A(f"        - {_q(cfg.get('geosite_cn', ''))}")
+    A("  # .cn / .com.cn 等国内后缀：不依赖分流表是否收录，固定走国内上游")
+    A("  - tag: cn_suffix")
+    A("    type: domain_set")
+    A("    args:")
+    A("      files:")
+    A(f"        - {_q(_cn_suffix_path(cfg))}")
     A("")
     if bl.get("enabled"):
         A("  # 广告与跟踪域名拦截：hosts 精确匹配（返回 0.0.0.0）+ 泛化匹配（返回 NXDOMAIN）")
@@ -141,6 +151,8 @@ def render_mosdns(cfg):
         A("        exec: accept")
     A("      - exec: $cache")
     A('      - matches: "qname $geosite_cn"')
+    A("        exec: $forward_local")
+    A('      - matches: "qname $cn_suffix"')
     A("        exec: $forward_local")
     A("      - exec: $forward_remote")
     A("")
@@ -208,7 +220,8 @@ def render_unbound(cfg):
 def render(cfg):
     """返回 [(路径, 内容), ...]；wg 未启用时仅返回 mosdns 配置。"""
     out = [(cfg.get("paths", {}).get("mosdns_conf", "/etc/mosdns/config.yaml"),
-            render_mosdns(cfg))]
+            render_mosdns(cfg)),
+           (_cn_suffix_path(cfg), "domain:cn\ndomain:com.cn\n")]
     wg = cfg.get("wg", {})
     if wg.get("enabled") and wg.get("conf"):
         out.append((wg["conf"], render_unbound(cfg)))

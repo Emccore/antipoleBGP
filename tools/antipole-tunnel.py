@@ -67,6 +67,10 @@ def _console_utf8():
 CHUNK = 262144             # 单次搬运字节：大块读取可显著摊薄每字节开销
 PIPE_CHUNK = 65536         # 直连通道起步缓冲：空闲/交互连接的常驻内存档
 PIPE_CHUNK_MAX = 262144    # 持续读满（下游有积压）时的加倍上限：块越大每 MB 系统调用越少
+# 未指定 --map 时的默认端口集合：常用服务端口默认映射；53、179、隧道控制/回连端口
+# 等敏感端口不纳入默认（需要时显式 --map 指定）。
+DEFAULT_MAPS = ("22", "80", "443", "8080", "8443")
+SENSITIVE_PORTS = {53, 179, 18281, 18282}
 # TLS 包裹为可选能力：默认走明文 TCP（服务端 tunnel.sni/cert/key 与客户端 --sni
 # 同时配置才启用加密），避免证书/域名配置抬高使用门槛
 DEFAULT_SNI = ""
@@ -967,6 +971,8 @@ def main():
     parser.add_argument("--once", action="store_true", help="只连一次，断开即退出")
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     args = parser.parse_args()
+    if args.insecure:
+        print("警告：--insecure 已关闭 TLS 证书校验，仅限诊断环境使用，公网请勿开启")
 
     file_cfg = load_config(args.config) if args.config else {}
     for key in ("server", "token", "sni"):
@@ -1001,9 +1007,11 @@ def main():
             sys.exit(asyncio.run(request_cert(args)))
         except KeyboardInterrupt:
             print("\n已取消")
-    if missing or not args.maps:
-        parser.error("缺少必填项：" + "、".join(
-            ([f"--{n}" for n in missing] + ([] if args.maps else ["--map"]))))
+    if not args.maps:                    # 未显式指定时用默认常用端口集合
+        args.maps = [parse_map(p) for p in DEFAULT_MAPS
+                     if int(p) not in SENSITIVE_PORTS]
+    if missing:
+        parser.error("缺少必填项：" + "、".join(f"--{n}" for n in missing))
 
     try:
         asyncio.run(_main(args))

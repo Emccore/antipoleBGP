@@ -23,6 +23,8 @@ upstreams:
 
 # 国内域名分流表（mosdns domain_set 文本，dnsctl geosite update 可更新）
 geosite_cn: /etc/antipole-dns/geosite_cn.txt
+# .cn / .com.cn 固定走国内上游（由 dnsctl 渲染生成，不依赖分流表是否收录）
+cn_suffix: /etc/antipole-dns/cn_suffix.txt
 
 # 广告与跟踪域名拦截（默认开启）：hosts 精确匹配返回 0.0.0.0，泛化匹配返回 NXDOMAIN
 blocklist:

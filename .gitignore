@@ -19,6 +19,8 @@ config-*.polluted*
 dist/certs/
 dist/*.json
 certs/
+antipole-tunnel-gui.json
+tools/antipole-tunnel-gui.json
 
 # 服务器抽取备份（含私钥/密码文件，严禁入库）
 backups/

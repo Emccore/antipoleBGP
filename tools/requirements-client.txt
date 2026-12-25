@@ -1,0 +1,3 @@
+# Windows 图形客户端构建依赖（服务端依赖见仓库根 requirements.txt）
+PyQt5==5.15.11
+pyinstaller==6.11.1

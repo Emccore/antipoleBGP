@@ -274,6 +274,10 @@ async def ensure_keys():
     """x25519 与 shortId 密钥：未生成时创建，已存在时复用。"""
     keys_dir = _kp("")
     keys_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        keys_dir.chmod(0o700)
+    except OSError:
+        pass
     priv_f, pub_f, sid_f = _kp("x25519.priv"), _kp("x25519.pub"), _kp("shortid")
     if not (priv_f.exists() and pub_f.exists() and sid_f.exists()):
         out = await cmd(_x()["bin"], "x25519", timeout=20)
@@ -291,6 +295,11 @@ async def ensure_keys():
         pub_f.write_text(pub)
         sid_f.write_text(secrets.token_hex(4))
         priv_f.chmod(0o600)
+    else:
+        try:
+            priv_f.chmod(0o600)    # 存量私钥权限收紧（最小权限）
+        except OSError:
+            pass
     return pub_f.read_text().strip(), sid_f.read_text().strip()
 
 

@@ -54,9 +54,36 @@ def json_err(msg, status=400):
 def _client_ip(request) -> str:
     remote = request.remote or ""
     try:
-        return str(ipaddress.ip_address(remote))
+        addr = ipaddress.ip_address(remote)
     except ValueError:
         return remote.split(":")[0] or "unknown"
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped:
+        addr = addr.ipv4_mapped
+    return str(addr)
+
+
+def _ip_allowed(ip: str) -> bool:
+    """来源是否在白名单内：回环地址始终放行，其余按配置 IP 或 CIDR 匹配。"""
+    if ip in ("127.0.0.1", "::1"):
+        return True
+    allow = CFG["server"].get("admin_allow") or []
+    try:
+        addr = ipaddress.ip_address(ip)
+    except ValueError:
+        return False
+    for item in allow:
+        item = str(item).strip()
+        if not item:
+            continue
+        try:
+            if "/" in item:
+                if addr in ipaddress.ip_network(item, strict=False):
+                    return True
+            elif addr == ipaddress.ip_address(item):
+                return True
+        except ValueError:
+            continue
+    return False
 
 
 class Guard:
@@ -979,7 +1006,7 @@ async def _login(request):
     name = (data.get("name") or "").strip()
     password = (data.get("password") or "").strip()
     user = core.get_user_by_name(name)
-    if not user or not core.verify_password(password, user.get("password_hash", "")):
+    if not user or not core.verify_and_upgrade_password(user, password):
         GUARD.login_fail(ip)
         return json_err("用户名或密码错误", 401)
     GUARD.login_ok(ip)
@@ -1033,15 +1060,13 @@ async def _index(request):
 
 def make_app() -> web.Application:
     app = web.Application(client_max_size=64 * 1024)
-    allow = CFG["server"].get("admin_allow") or []
-    if allow:
-        @web.middleware
-        async def allow_mw(request, handler):
-            ip = _client_ip(request)
-            if ip not in allow and ip not in ("127.0.0.1", "::1"):
-                return json_err("来源不在白名单", 403)
-            return await handler(request)
-        app.middlewares.append(allow_mw)
+
+    @web.middleware
+    async def allow_mw(request, handler):
+        if not _ip_allowed(_client_ip(request)):
+            return json_err("来源不在白名单", 403)
+        return await handler(request)
+    app.middlewares.append(allow_mw)
 
     router = app.router
     router.add_get("/api/status", status)

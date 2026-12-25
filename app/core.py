@@ -14,8 +14,11 @@ import asyncio
 import contextlib
 import contextvars
 import copy
+import hashlib
+import hmac
 import ipaddress
 import os
+import secrets
 import sqlite3
 import threading
 import time
@@ -62,11 +65,13 @@ DEFAULT_SENSITIVE_DOMAINS = [
 
 DEFAULTS = {
     "server": {
-        "host": "::",
+        "host": "127.0.0.1",           # 默认仅回环可达；需远程管理时显式配 admin_allow 后再放开
         "port": 9090,
         "admin_token": "change-me",
         "view_token": "",
-        "admin_allow": [],
+        "admin_allow": [],             # 来源白名单；留空仅允许回环地址
+        "tls_cert": "",                # 可选：管理面 HTTPS 证书（与 tls_key 同时配置生效）
+        "tls_key": "",
         "register_enabled": False,     # 自助注册服务开关（默认关闭）
         "register_port": 18290,        # 自助注册监听端口
         "public_ip": "",               # 对外公布的接入地址（留空自动探测）
@@ -118,7 +123,7 @@ DEFAULTS = {
         # （如 sshd 的 22、nginx 的 443），用户绑不上，会给出明确原因。
         # min_port / deny_ports 保留为可选的收紧开关。
         "min_port": 1,
-        "deny_ports": [],
+        "deny_ports": [53, 179, 18281, 18282],   # 敏感/自身端口默认禁止映射
     },
     # 地址与账户绑定：分配的 /128 永久不变，默认不做轮换。
     # 仅在明确需要"出口调度"时才把 enabled 打开；隧道用户的地址是端口映射与证书的锚点，
@@ -961,11 +966,48 @@ def internal_v4(user_id: int) -> str:
 # 六、口令哈希
 # ============================================================
 
-def hash_password(password: str) -> str:
-    import hashlib
+_PBKDF2_PREFIX = "pbkdf2_sha256"
+_PBKDF2_ITER = 260000
+
+
+def _legacy_hash_password(password: str) -> str:
+    """旧版单次 SHA-256（固定前缀，无盐），仅用于验证存量口令并在登录后自动升级。"""
     return hashlib.sha256(("antipole$" + password).encode()).hexdigest()
 
 
+def hash_password(password: str) -> str:
+    """PBKDF2-HMAC-SHA256 + 每用户随机盐，格式：pbkdf2_sha256$迭代次数$盐$摘要。"""
+    salt = secrets.token_hex(16)
+    digest = hashlib.pbkdf2_hmac(
+        "sha256", password.encode("utf-8"), bytes.fromhex(salt), _PBKDF2_ITER).hex()
+    return f"{_PBKDF2_PREFIX}${_PBKDF2_ITER}${salt}${digest}"
+
+
 def verify_password(password: str, hashed: str) -> bool:
-    import hmac
-    return bool(hashed) and hmac.compare_digest(hash_password(password), hashed)
+    if not hashed:
+        return False
+    if hashed.startswith(_PBKDF2_PREFIX + "$"):
+        try:
+            _, iterations, salt, expected = hashed.split("$", 3)
+            calc = hashlib.pbkdf2_hmac(
+                "sha256", password.encode("utf-8"), bytes.fromhex(salt),
+                int(iterations)).hex()
+        except (ValueError, TypeError):
+            return False
+        return hmac.compare_digest(calc, expected)
+    return hmac.compare_digest(_legacy_hash_password(password), hashed)
+
+
+def password_needs_rehash(hashed: str) -> bool:
+    """旧版哈希（非 PBKDF2 加盐）在下次成功登录时升级为新格式。"""
+    return bool(hashed) and not hashed.startswith(_PBKDF2_PREFIX + "$")
+
+
+def verify_and_upgrade_password(user: dict, password: str) -> bool:
+    """校验口令；存量旧哈希通过后立即升级为 PBKDF2 加盐存储。"""
+    hashed = user.get("password_hash", "")
+    if not verify_password(password, hashed):
+        return False
+    if password_needs_rehash(hashed):
+        update_user(user["id"], password_hash=hash_password(password))
+    return True
