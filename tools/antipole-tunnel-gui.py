@@ -45,12 +45,15 @@ DEFAULT_CFG = {
     "domain": "",
     "renew": False,
     "renew_days": 30,
-    "nick": "alice",
+    "nick": "",
     "bg": "",
     "lang": "ZH-CN",
     "remember": True,
 }
-__version__ = "1.3"
+__version__ = "1.4"
+
+BG_ASSETS = {"day": "bg-day.jpg", "dusk": "bg-dusk.jpg", "night": "bg-night.jpg"}
+BG_PERIOD_LABELS = {"day": "白天", "dusk": "傍晚", "night": "夜晚"}
 
 
 def base_dir() -> Path:
@@ -58,6 +61,75 @@ def base_dir() -> Path:
     if getattr(sys, "frozen", False):
         return Path(sys.executable).resolve().parent
     return Path(__file__).resolve().parent
+
+
+def asset_path(name: str) -> str:
+    """定位随包资源：exe 同目录 / assets / PyInstaller 解包目录。"""
+    bases = []
+    if getattr(sys, "_MEIPASS", None):
+        bases.append(Path(sys._MEIPASS))
+    bases.extend((base_dir(), Path(__file__).resolve().parent))
+    rel = Path(name)
+    for base in bases:
+        for cand in (base / rel, base / "assets" / rel):
+            if cand.is_file():
+                return str(cand)
+    return ""
+
+
+def time_period(hour=None) -> str:
+    """按本地时间返回背景时段：06–16 白天，17–18 傍晚，其余夜晚。"""
+    h = time.localtime().tm_hour if hour is None else int(hour)
+    if 6 <= h < 17:
+        return "day"
+    if 17 <= h < 19:
+        return "dusk"
+    return "night"
+
+
+def parse_rate(text: str) -> float:
+    """把 '64.0KB/s' / '1.2MB/s' 解析为字节每秒。"""
+    m = re.match(r"\s*([\d.]+)\s*([KMGT]?)B/s", str(text or ""), re.I)
+    if not m:
+        return 0.0
+    try:
+        value = float(m.group(1))
+    except ValueError:
+        return 0.0
+    mult = {"": 1, "K": 1024, "M": 1024 ** 2, "G": 1024 ** 3, "T": 1024 ** 4}
+    return value * mult.get(m.group(2).upper(), 1)
+
+
+def human_bps(value: float) -> str:
+    """字节每秒格式化为与客户端日志一致的短文本。"""
+    if value < 1024:
+        return f"{value:.0f}B/s"
+    for unit, scale in (("KB/s", 1024), ("MB/s", 1024 ** 2), ("GB/s", 1024 ** 3)):
+        if value < scale * 1024:
+            val = value / scale
+            return f"{val:.1f}{unit}" if val < 100 else f"{val:.0f}{unit}"
+    return f"{value / 1024 ** 3:.1f}GB/s"
+
+
+_WORLD_LAND = None
+
+
+def load_world_land():
+    """加载真实世界陆地轮廓（Natural Earth 110m 简化，随包分发）。"""
+    global _WORLD_LAND
+    if _WORLD_LAND is not None:
+        return _WORLD_LAND
+    raw = None
+    for name in ("world_land.json", "tools/world_land.json"):
+        path = asset_path(name)
+        if path:
+            try:
+                raw = json.loads(Path(path).read_text(encoding="utf-8"))
+                break
+            except (OSError, ValueError):
+                pass
+    _WORLD_LAND = raw or []
+    return _WORLD_LAND
 
 
 def load_client():
@@ -354,9 +426,9 @@ from PyQt5.QtNetwork import QNetworkAccessManager, QNetworkRequest, QNetworkRepl
 
 QSS = """
 QWidget { color: #1f2937; font-family: "Microsoft YaHei UI", "Noto Sans CJK SC", "PingFang SC", sans-serif; }
-QFrame#glassCard { background: rgba(255,255,255,0.88); border: 1px solid #dcebfa; border-radius: 18px; }
-QFrame#glassPanel { background: rgba(255,255,255,0.80); border: 1px solid #dcebfa; border-radius: 16px; }
-QFrame#sidePanel { background: rgba(255,255,255,0.80); border: 1px solid #dcebfa; border-radius: 16px; }
+QFrame#glassCard { background: rgba(255,255,255,232); border: 1px solid #dcebfa; border-radius: 18px; }
+QFrame#glassPanel { background: rgba(255,255,255,216); border: 1px solid #dcebfa; border-radius: 16px; }
+QFrame#sidePanel { background: rgba(255,255,255,216); border: 1px solid #dcebfa; border-radius: 16px; }
 QFrame#rowCard { background: #ffffff; border: 1px solid #dcebfa; border-radius: 12px; }
 QFrame#warnCard { background: #fff4e8; border: 1.5px solid #ffc98a; border-radius: 14px; }
 QLabel#h1 { font-size: 22px; font-weight: bold; color: #1f2937; }
@@ -365,9 +437,9 @@ QLabel#subText { font-size: 12px; color: #5b6b82; }
 QLabel#hintText { font-size: 11px; color: #94a3b8; }
 QLabel#cardKey { font-size: 12px; color: #5b6b82; font-weight: bold; }
 QLabel#cardVal { font-size: 19px; font-weight: bold; color: #1f2937; }
-QLabel#cardValSm { font-size: 13px; font-weight: bold; color: #1f2937; }
+QLabel#cardValSm { font-size: 12px; font-weight: bold; color: #1f2937; }
 QLabel#cardValSky { font-size: 19px; font-weight: bold; color: #0369a1; }
-QLabel#cardValSkySm { font-size: 13px; font-weight: bold; color: #0369a1; }
+QLabel#cardValSkySm { font-size: 12px; font-weight: bold; color: #0369a1; }
 QLabel#cardValOrg { font-size: 19px; font-weight: bold; color: #ea6a0a; }
 QLabel#rowLab { font-size: 13px; color: #5b6b82; font-weight: bold; }
 QLabel#rowVal { font-size: 13px; color: #1f2937; font-weight: bold; }
@@ -399,8 +471,7 @@ QPushButton#outlineBtn:hover { border-color: #ffc98a; color: #ea6a0a; background
 QPushButton#nav { text-align: left; padding: 0 14px; height: 42px; border: none; border-radius: 11px; color: #5b6b82; background: transparent; font-size: 14px; font-weight: bold; }
 QPushButton#nav:hover { background: rgba(14,165,233,20); color: #0369a1; }
 QPushButton#nav:checked { background: qlineargradient(x1:0,y1:0,x2:1,y2:0, stop:0 #ff8a1f, stop:1 #ffa94d); color: #ffffff; }
-QPushButton#avatar { border: none; border-radius: 32px; background: qlineargradient(x1:0,y1:0,x2:1,y2:1, stop:0 #ff8a1f, stop:1 #38bdf8); color: #ffffff; font-size: 24px; font-weight: bold; }
-QPushButton#avatar:hover { background: qlineargradient(x1:0,y1:0,x2:1,y2:1, stop:0 #f57f12, stop:1 #0ea5e9); }
+QPushButton#avatar { border: none; background: transparent; padding: 0; }
 QPushButton#winBtn { border: none; background: transparent; color: #94a3b8; border-radius: 7px; font-size: 13px; font-weight: bold; width: 28px; height: 24px; }
 QPushButton#winBtn:hover { background: rgba(14,165,233,25); color: #0369a1; }
 QPushButton#winClose { border: none; background: transparent; color: #94a3b8; border-radius: 7px; font-size: 14px; font-weight: bold; width: 28px; height: 24px; }
@@ -416,6 +487,7 @@ QScrollArea { background: transparent; border: none; }
 QScrollBar:vertical { background: transparent; width: 8px; margin: 0; }
 QScrollBar::handle:vertical { background: #d6e6f6; border-radius: 4px; min-height: 24px; }
 QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0; }
+QScrollBar:horizontal { height: 0; }
 """
 
 
@@ -487,53 +559,102 @@ class TitleBar(QWidget):
 
 
 class Backdrop(QWidget):
-    """窗口背景：圆角渐变 + 橘/蓝光晕 + 可选自定义背景图。"""
+    """窗口背景：时段主题渐变 + 橘/蓝光晕 + 自定义背景图（切换时淡入淡出）。"""
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self._pix = None
+        self._pix_old = None
+        self._fade = 1.0
+        self._period = "day"
         self._bg_source = ""
+        self._fade_timer = QTimer(self)
+        self._fade_timer.timeout.connect(self._fade_step)
         self.setAttribute(Qt.WA_TranslucentBackground, True)
 
-    def set_bg_pixmap(self, pix):
+    def set_period(self, period: str):
+        self._period = period if period in ("day", "dusk", "night") else "day"
+        self.update()
+
+    def set_bg_pixmap(self, pix, period=None, animate=True):
+        if period:
+            self.set_period(period)
+        if (animate and self._pix is not None and not self._pix.isNull()
+                and pix is not None and not pix.isNull()):
+            self._pix_old = self._pix
+            self._fade = 0.0
+            self._fade_timer.start(28)
+        else:
+            self._pix_old = None
+            self._fade = 1.0
+            self._fade_timer.stop()
         self._pix = pix
+        self.update()
+
+    def _fade_step(self):
+        self._fade = min(1.0, self._fade + 0.075)
+        if self._fade >= 1.0:
+            self._pix_old = None
+            self._fade_timer.stop()
         self.update()
 
     def set_bg_source(self, source):
         self._bg_source = (source or "").strip()
 
+    def _draw_cover(self, p, pix, opacity):
+        if pix is None or pix.isNull():
+            return
+        scaled = pix.scaled(self.size(), Qt.KeepAspectRatioByExpanding,
+                            Qt.SmoothTransformation)
+        p.setOpacity(opacity)
+        p.drawPixmap(int((self.width() - scaled.width()) / 2),
+                     int((self.height() - scaled.height()) / 2), scaled)
+        p.setOpacity(1.0)
+
     def paintEvent(self, event):
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing, True)
+        p.setRenderHint(QPainter.SmoothPixmapTransform, True)
         r = QRectF(self.rect()).adjusted(1, 1, -1, -1)
         path = QPainterPath()
         path.addRoundedRect(r, 18, 18)
         p.setClipPath(path)
+        # 时段底色渐变：白天明亮天蓝、傍晚暖紫橙、夜晚深靛蓝
+        themes = {
+            "day": ("#fdfefe", "#f4faff", "#fff9f2", (56, 189, 248, 52), (255, 138, 31, 44)),
+            "dusk": ("#fdf7f4", "#fbf3ff", "#fff2e6", (168, 120, 255, 62), (255, 146, 70, 70)),
+            "night": ("#f2f6fc", "#eaf1fb", "#f4f1fb", (76, 112, 220, 58), (140, 92, 220, 42)),
+        }
+        c0, c1, c2, blue_rgb, org_rgb = themes.get(self._period, themes["day"])
         grad = QLinearGradient(0, 0, self.width(), self.height())
-        grad.setColorAt(0.0, QColor("#fdfefe"))
-        grad.setColorAt(0.55, QColor("#f4faff"))
-        grad.setColorAt(1.0, QColor("#fff9f2"))
+        grad.setColorAt(0.0, QColor(c0))
+        grad.setColorAt(0.55, QColor(c1))
+        grad.setColorAt(1.0, QColor(c2))
         p.fillRect(r, grad)
         blue = QRadialGradient(QPointF(self.width() * 0.88, -self.height() * 0.08),
                                self.width() * 0.62)
-        blue.setColorAt(0.0, QColor(56, 189, 248, 52))
-        blue.setColorAt(1.0, QColor(56, 189, 248, 0))
+        blue.setColorAt(0.0, QColor(*blue_rgb))
+        blue.setColorAt(1.0, QColor(*blue_rgb[:3], 0))
         p.fillRect(r, blue)
         org = QRadialGradient(QPointF(-self.width() * 0.04, self.height() * 1.04),
                               self.width() * 0.55)
-        org.setColorAt(0.0, QColor(255, 138, 31, 44))
-        org.setColorAt(1.0, QColor(255, 138, 31, 0))
+        org.setColorAt(0.0, QColor(*org_rgb))
+        org.setColorAt(1.0, QColor(*org_rgb[:3], 0))
         p.fillRect(r, org)
         if self._pix is not None and not self._pix.isNull():
-            scaled = self._pix.scaled(self.size(), Qt.KeepAspectRatioByExpanding,
-                                      Qt.SmoothTransformation)
-            p.setOpacity(0.92)
-            p.drawPixmap(int((self.width() - scaled.width()) / 2),
-                         int((self.height() - scaled.height()) / 2), scaled)
-            p.setOpacity(1.0)
-            p.fillRect(r, QColor(255, 255, 255, 46))
+            if self._pix_old is not None and self._fade < 1.0:
+                self._draw_cover(p, self._pix_old, 0.94)
+                self._draw_cover(p, self._pix, 0.94 * self._fade)
+            else:
+                self._draw_cover(p, self._pix, 0.94)
+            # 薄纱遮罩：按时段微调，保证卡片与文字可读性
+            veils = {"day": QColor(255, 255, 255, 34),
+                     "dusk": QColor(255, 248, 242, 52),
+                     "night": QColor(15, 23, 42, 74)}
+            p.fillRect(r, veils.get(self._period, veils["day"]))
         p.setClipping(False)
-        p.setPen(QPen(QColor("#e5eefb"), 1))
+        border = {"day": "#e5eefb", "dusk": "#eadff4", "night": "#d7dff0"}.get(self._period, "#e5eefb")
+        p.setPen(QPen(QColor(border), 1))
         p.setBrush(Qt.NoBrush)
         p.drawRoundedRect(r, 18, 18)
         p.end()
@@ -572,12 +693,292 @@ class Spinner(QWidget):
 
 
 class WorldMapWidget(QWidget):
-    """主页面世界地图与节点连线（自绘）。"""
+    """主页面真实世界地图：Natural Earth 陆地轮廓 + 经纬网 + 节点弧线与动态流量粒子。"""
+
+    NODES = (("SG", 103.8, 1.35, "#ff8a1f"),
+             ("HK", 114.2, 22.3, "#38bdf8"),
+             ("JP", 139.7, 35.7, "#0ea5e9"))
+    ARCS = ((0, 1, "#38bdf8"), (0, 2, "#ff8a1f"), (1, 2, "#0ea5e9"))
 
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.setMinimumHeight(220)
-        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        self._land = load_world_land()
+        self._phase = 0.0
+        self._flow = 0.0
+        self._active = False
+        self.setMinimumHeight(280)
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+        self._timer = QTimer(self)
+        self._timer.timeout.connect(self._tick)
+
+    def showEvent(self, event):
+        self._timer.start(40)
+        super().showEvent(event)
+
+    def hideEvent(self, event):
+        self._timer.stop()
+        super().hideEvent(event)
+
+    def _tick(self):
+        # 有流量时粒子更快，空闲时缓慢呼吸，避免页面死板
+        speed = 0.006 + self._flow * 0.028
+        self._phase = (self._phase + speed) % 1.0
+        self.update()
+
+    def set_flow(self, up_bps: float, down_bps: float, active: bool):
+        self._active = bool(active)
+        if active:
+            # 1MB/s 约达到满速视觉，超过后保持最高速度
+            self._flow = max(0.0, min(1.0, (up_bps + down_bps) / (2 * 1024 * 1024)))
+        else:
+            self._flow = 0.0
+        self.update()
+
+    def _map_frame(self, w, h):
+        area = QRectF(18, 42, max(10, w - 36), max(10, h - 60))
+        # 经度 -180..180，纬度 -58..84（去掉南极，保留主要大陆）
+        scale = min(area.width() / 360.0, area.height() / 142.0)
+        mw, mh = 360.0 * scale, 142.0 * scale
+        ox = area.x() + (area.width() - mw) / 2.0
+        oy = area.y() + (area.height() - mh) / 2.0
+
+        def proj(lon, lat):
+            return QPointF(ox + (lon + 180.0) * scale, oy + (84.0 - lat) * scale)
+
+        return QRectF(ox, oy, mw, mh), proj, scale
+
+    def paintEvent(self, event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing, True)
+        p.setRenderHint(QPainter.SmoothPixmapTransform, True)
+        w, h = self.width(), self.height()
+        r = QRectF(1, 1, w - 2, h - 2)
+        p.setPen(QPen(QColor("#dcebfa"), 1))
+        p.setBrush(QColor(255, 255, 255, 238))
+        p.drawRoundedRect(r, 16, 16)
+        p.setClipPath(self._round_path(r, 16))
+
+        # 标题胶囊与图例
+        pill = QRectF(14, 11, 196, 24)
+        p.setPen(QPen(QColor("#bfe0f7"), 1))
+        p.setBrush(QColor("#eaf6ff"))
+        p.drawRoundedRect(pill, 11, 11)
+        p.setPen(QColor("#0369a1"))
+        p.setFont(_font(8, True))
+        p.drawText(pill, Qt.AlignCenter, "世界地图与实时节点流量")
+        p.setFont(_font(8))
+        p.setPen(QColor("#94a3b8"))
+        p.drawText(QRectF(w - 210, 11, 196, 24), Qt.AlignRight | Qt.AlignVCenter,
+                   "Natural Earth · 等距圆柱投影")
+
+        map_rect, proj, scale = self._map_frame(w, h)
+        # 海洋底色面板
+        p.setPen(Qt.NoPen)
+        ocean = QLinearGradient(map_rect.left(), map_rect.top(),
+                                map_rect.left(), map_rect.bottom())
+        ocean.setColorAt(0.0, QColor("#f2f9ff"))
+        ocean.setColorAt(1.0, QColor("#e3f1fd"))
+        p.setBrush(QBrush(ocean))
+        p.drawRoundedRect(map_rect.adjusted(-6, -4, 6, 4), 12, 12)
+
+        # 经纬网（每 30 度）
+        p.setBrush(Qt.NoBrush)
+        for lon in range(-150, 181, 30):
+            a = proj(lon, 84)
+            b = proj(lon, -58)
+            p.setPen(QPen(QColor(147, 197, 253, 60), 0.8))
+            p.drawLine(a, b)
+        for lat in (-30, 0, 30, 60):
+            a = proj(-180, lat)
+            b = proj(180, lat)
+            pen = QPen(QColor(14, 165, 233, 85 if lat == 0 else 55), 1.0 if lat == 0 else 0.8)
+            if lat == 0:
+                pen.setStyle(Qt.DashLine)
+            p.setPen(pen)
+            p.drawLine(a, b)
+
+        # 真实陆地轮廓（Natural Earth 110m 简化）
+        land_grad = QLinearGradient(0, map_rect.top(), 0, map_rect.bottom())
+        land_grad.setColorAt(0.0, QColor("#e2f1fe"))
+        land_grad.setColorAt(1.0, QColor("#c8e3fa"))
+        p.setBrush(QBrush(land_grad))
+        p.setPen(QPen(QColor("#8fc2e6"), 0.75))
+        for poly in self._land:
+            path = QPainterPath()
+            for i, item in enumerate(poly):
+                if len(item) < 2:
+                    continue
+                pt = proj(float(item[0]), float(item[1]))
+                if i == 0:
+                    path.moveTo(pt)
+                else:
+                    path.lineTo(pt)
+            if path.elementCount() >= 3:
+                path.closeSubpath()
+                p.drawPath(path)
+
+        # 节点坐标与弧线
+        pts = [proj(lon, lat) for _n, lon, lat, _c in self.NODES]
+        arcs = []
+        for i, j, color in self.ARCS:
+            a, b = pts[i], pts[j]
+            ctrl = QPointF((a.x() + b.x()) / 2.0,
+                           min(a.y(), b.y()) - max(26.0, map_rect.height() * 0.20))
+            path = QPainterPath(a)
+            path.quadTo(ctrl, b)
+            base = QColor(color)
+            arcs.append((path, base))
+            base_pen = QPen(base, 1.4, Qt.DashLine)
+            base_pen.setDashPattern([4, 5])
+            base_pen.setColor(QColor(base.red(), base.green(), base.blue(), 120))
+            p.setPen(base_pen)
+            p.setBrush(Qt.NoBrush)
+            p.drawPath(path)
+
+        # 沿弧线流动的流量粒子：数量/速度/亮度随实时速率变化
+        for path, color in arcs:
+            length = max(1.0, path.length())
+            count = 2 + int(round(self._flow * 4))
+            dot_r = 2.0 + self._flow * 2.2
+            for k in range(count):
+                t = (self._phase * (1.0 + 0.25 * self._flow) + k / count) % 1.0
+                pt = path.pointAtPercent(t)
+                glow_r = dot_r * (3.2 + 1.2 * self._flow)
+                halo = QRadialGradient(pt, glow_r)
+                c = QColor(color)
+                halo.setColorAt(0.0, QColor(c.red(), c.green(), c.blue(), int(90 + 70 * self._flow)))
+                halo.setColorAt(1.0, QColor(c.red(), c.green(), c.blue(), 0))
+                p.setPen(Qt.NoPen)
+                p.setBrush(QBrush(halo))
+                p.drawEllipse(pt, glow_r, glow_r)
+                p.setBrush(QColor(color))
+                p.drawEllipse(pt, dot_r, dot_r)
+                # 尾迹：沿路径回溯几小段，越远越淡
+                tail_pen = QPen(QColor(color.red(), color.green(), color.blue(), 90))
+                tail_pen.setWidthF(1.4)
+                p.setPen(tail_pen)
+                p.setBrush(Qt.NoBrush)
+                prev = pt
+                for step in range(1, 5):
+                    tt = (t - step * 0.014) % 1.0
+                    cur = path.pointAtPercent(tt)
+                    tail_pen.setColor(QColor(color.red(), color.green(), color.blue(),
+                                             max(10, 90 - step * 18)))
+                    p.setPen(tail_pen)
+                    p.drawLine(prev, cur)
+                    prev = cur
+            _ = length
+
+        # 节点光环与标签
+        for idx, ((name, _lon, _lat, color), pos) in enumerate(zip(self.NODES, pts)):
+            pulse = 0.5 + 0.5 * __import__("math").sin(
+                2 * __import__("math").pi * (self._phase * 1.6 + idx * 0.27))
+            halo_r = 8 + 3 * pulse + 2 * self._flow
+            halo = QRadialGradient(pos, halo_r)
+            c = QColor(color)
+            halo.setColorAt(0.0, QColor(c.red(), c.green(), c.blue(), 85))
+            halo.setColorAt(1.0, QColor(c.red(), c.green(), c.blue(), 0))
+            p.setPen(Qt.NoPen)
+            p.setBrush(QBrush(halo))
+            p.drawEllipse(pos, halo_r, halo_r)
+            p.setPen(QPen(QColor("#ffffff"), 1.6))
+            p.setBrush(QColor(color))
+            p.drawEllipse(pos, 4.6, 4.6)
+            if idx == 1:                       # HK 标签放左下方，避免与 JP/SG 重叠
+                tag = QRectF(pos.x() - 48, pos.y() + 8, 38, 20)
+            else:
+                tag = QRectF(pos.x() + 9, pos.y() - 10, 38, 20)
+            p.setPen(QPen(QColor("#cfe6f8"), 1))
+            p.setBrush(QColor(255, 255, 255, 225))
+            p.drawRoundedRect(tag, 8, 8)
+            p.setPen(QColor("#0369a1"))
+            p.setFont(_font(8, True))
+            p.drawText(tag, Qt.AlignCenter, name)
+
+        # 底部小字说明
+        p.setFont(_font(8))
+        p.setPen(QColor("#7d8ea6"))
+        state = "流量粒子随实时速率变化" if self._active else "未连接 · 待机状态"
+        p.drawText(QRectF(20, h - 22, w - 40, 16), Qt.AlignLeft | Qt.AlignVCenter,
+                   f"节点：SG / HK / JP · 缩放 {scale:.2f}x · {state}")
+        p.setClipping(False)
+        p.end()
+
+    @staticmethod
+    def _round_path(rect, radius):
+        path = QPainterPath()
+        path.addRoundedRect(rect, radius, radius)
+        return path
+
+
+class TrafficChart(QWidget):
+    """实时流量面板：自绘双路平滑曲线 + 自适应缩放 + 点击切换视图。"""
+
+    MODES = ("双向", "仅上行", "仅下行")
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._up_hist = [0.0] * 60
+        self._down_hist = [0.0] * 60
+        self._up_cur = 0.0
+        self._down_cur = 0.0
+        self._active = False
+        self._mode = 0
+        self._phase = 0.0
+        self.setMinimumWidth(226)
+        self.setMaximumWidth(260)
+        self.setMinimumHeight(280)
+        self.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Expanding)
+        self.setCursor(Qt.PointingHandCursor)
+        self.setToolTip("点击切换：双向 / 仅上行 / 仅下行；纵轴随峰值自动缩放")
+        self._timer = QTimer(self)
+        self._timer.timeout.connect(self._tick)
+
+    def showEvent(self, event):
+        self._timer.start(40)
+        super().showEvent(event)
+
+    def hideEvent(self, event):
+        self._timer.stop()
+        super().hideEvent(event)
+
+    def _tick(self):
+        self._phase = (self._phase + 0.035) % 1.0
+        if self._active or self._up_cur > 1 or self._down_cur > 1:
+            self.update()
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.LeftButton:
+            self._mode = (self._mode + 1) % len(self.MODES)
+            self.update()
+
+    def set_active(self, active: bool):
+        self._active = bool(active)
+        self.update()
+
+    def add_sample(self, up_bps: float, down_bps: float):
+        self._up_hist.pop(0)
+        self._up_hist.append(max(0.0, up_bps))
+        self._down_hist.pop(0)
+        self._down_hist.append(max(0.0, down_bps))
+        self._up_cur = max(0.0, up_bps)
+        self._down_cur = max(0.0, down_bps)
+        self.update()
+
+    @staticmethod
+    def _smooth_path(pts):
+        path = QPainterPath()
+        if not pts:
+            return path
+        path.moveTo(pts[0])
+        if len(pts) == 1:
+            return path
+        for i in range(1, len(pts) - 1):
+            mid = QPointF((pts[i].x() + pts[i + 1].x()) / 2.0,
+                          (pts[i].y() + pts[i + 1].y()) / 2.0)
+            path.quadTo(pts[i], mid)
+        path.lineTo(pts[-1])
+        return path
 
     def paintEvent(self, event):
         p = QPainter(self)
@@ -585,53 +986,465 @@ class WorldMapWidget(QWidget):
         w, h = self.width(), self.height()
         r = QRectF(1, 1, w - 2, h - 2)
         p.setPen(QPen(QColor("#dcebfa"), 1))
-        p.setBrush(QColor(255, 255, 255, 235))
-        p.drawRoundedRect(r, 14, 14)
-        p.setClipRect(r.adjusted(1, 1, -1, -1))
-        # 顶部标签胶囊
-        pill = QRectF(14, 12, 196, 24)
+        p.setBrush(QColor(255, 255, 255, 238))
+        p.drawRoundedRect(r, 16, 16)
+        p.setClipPath(self._round_path(r, 16))
+
+        p.setPen(QColor("#1f2937"))
+        p.setFont(_font(10, True))
+        p.drawText(QRectF(16, 12, 100, 22), Qt.AlignLeft | Qt.AlignVCenter, "实时流量")
+        mode_pill = QRectF(w - 86, 12, 70, 22)
         p.setPen(QPen(QColor("#bfe0f7"), 1))
         p.setBrush(QColor("#eaf6ff"))
-        p.drawRoundedRect(pill, 11, 11)
+        p.drawRoundedRect(mode_pill, 11, 11)
         p.setPen(QColor("#0369a1"))
         p.setFont(_font(8, True))
-        p.drawText(pill, Qt.AlignCenter, "世界地图与实时地理位置访问")
-        # 地球经纬网
-        cx, cy = w * 0.5, h * 0.56
-        p.setPen(QPen(QColor(158, 213, 242, 70), 1))
-        p.setBrush(Qt.NoBrush)
-        for rx, ry in ((w * 0.40, h * 0.36), (w * 0.29, h * 0.27), (w * 0.17, h * 0.17)):
-            p.drawEllipse(QPointF(cx, cy), rx, ry)
-        p.drawLine(QPointF(w * 0.10, cy), QPointF(w * 0.90, cy))
-        p.drawLine(QPointF(cx, h * 0.14), QPointF(cx, h * 0.94))
-        # 节点坐标
-        sg = QPointF(w * 0.20, h * 0.64)
-        hk = QPointF(w * 0.68, h * 0.52)
-        jp = QPointF(w * 0.84, h * 0.72)
-        # 虚线连线
-        for a, b, color in ((sg, hk, "#38bdf8"), (sg, jp, "#0ea5e9"), (hk, jp, "#ff8a1f")):
-            pen = QPen(QColor(color), 1.6, Qt.DashLine)
-            pen.setDashPattern([5, 5])
+        p.drawText(mode_pill, Qt.AlignCenter, self.MODES[self._mode] + " ⇄")
+
+        # 当前速率
+        p.setFont(_font(8, True))
+        p.setPen(QColor("#ea6a0a"))
+        p.drawText(QRectF(16, 42, 100, 16), Qt.AlignLeft, "↑ 上行")
+        p.setPen(QColor("#0369a1"))
+        p.drawText(QRectF(w / 2 + 2, 42, 100, 16), Qt.AlignLeft, "↓ 下行")
+        p.setFont(_font(13, True))
+        p.setPen(QColor("#ea6a0a"))
+        p.drawText(QRectF(16, 58, w / 2 - 18, 24), Qt.AlignLeft,
+                   human_bps(self._up_cur) if self._active or self._up_cur > 1 else "-")
+        p.setPen(QColor("#0369a1"))
+        p.drawText(QRectF(w / 2 + 2, 58, w / 2 - 18, 24), Qt.AlignLeft,
+                   human_bps(self._down_cur) if self._active or self._down_cur > 1 else "-")
+
+        chart = QRectF(14, 94, w - 28, max(96, h - 144))
+        p.setPen(QPen(QColor("#e2eefb"), 1))
+        p.setBrush(QColor("#f6fbff"))
+        p.drawRoundedRect(chart, 10, 10)
+        inner = chart.adjusted(8, 12, -8, -10)
+
+        up_hist = list(self._up_hist)
+        down_hist = list(self._down_hist)
+        if self._mode == 1:
+            down_hist = [0.0] * len(down_hist)
+        elif self._mode == 2:
+            up_hist = [0.0] * len(up_hist)
+        peak = max(max(up_hist), max(down_hist), 1024.0)
+        # 自动缩放：向上取整到易读刻度
+        nice = 1.0
+        for unit in (1024.0, 1024 ** 2, 1024 ** 3, 1024 ** 4):
+            if peak <= unit * 1024:
+                nice = unit
+                break
+        y_max = max(1024.0, (int(peak / nice * 10 + 0.999) / 10.0) * nice)
+
+        for frac in (0.25, 0.5, 0.75, 1.0):
+            yy = inner.bottom() - inner.height() * frac
+            pen = QPen(QColor(191, 219, 254, 120), 0.8, Qt.DashLine)
             p.setPen(pen)
-            path = QPainterPath(a)
-            mid = QPointF((a.x() + b.x()) / 2, min(a.y(), b.y()) - h * 0.18)
-            path.quadTo(mid, b)
-            p.drawPath(path)
-        nodes = ((sg, "SG", "#ff8a1f"), (hk, "HK", "#38bdf8"), (jp, "JP", "#0ea5e9"))
-        for pos, name, color in nodes:
-            halo = QRadialGradient(pos, 16)
-            c = QColor(color)
-            c.setAlpha(120)
-            halo.setColorAt(0.0, c)
-            halo.setColorAt(1.0, QColor(c.red(), c.green(), c.blue(), 0))
+            p.drawLine(QPointF(inner.left(), yy), QPointF(inner.right(), yy))
+        p.setFont(_font(7))
+        p.setPen(QColor("#94a3b8"))
+        p.drawText(QRectF(inner.left() + 2, inner.top() - 2, 70, 12), Qt.AlignLeft,
+                   human_bps(y_max))
+
+        idle = not self._active and max(max(up_hist), max(down_hist)) <= 1.0
+        if idle:
+            # 待机状态：缓慢流动的装饰波纹，界面不呆板
+            wave = QPainterPath()
+            steps = 48
+            for i in range(steps + 1):
+                xx = inner.left() + inner.width() * i / steps
+                yy = inner.bottom() - 4 - 3.2 * (
+                    0.5 + 0.5 * __import__("math").sin(i * 0.42 + self._phase * 6.28))
+                if i == 0:
+                    wave.moveTo(xx, yy)
+                else:
+                    wave.lineTo(xx, yy)
+            pen = QPen(QColor(147, 197, 253, 150), 1.4)
+            p.setPen(pen)
+            p.setBrush(Qt.NoBrush)
+            p.drawPath(wave)
+            p.setFont(_font(8))
+            p.setPen(QColor("#94a3b8"))
+            p.drawText(chart, Qt.AlignCenter, "等待隧道流量数据…")
+        else:
+            dx = inner.width() / max(1, len(up_hist) - 1)
+            series = ((up_hist, QColor("#ff8a1f"), QColor(255, 138, 31, 70)),
+                      (down_hist, QColor("#0ea5e9"), QColor(14, 165, 233, 70)))
+            for vals, color, fill_color in series:
+                if max(vals) <= 0 and self._mode in (1, 2):
+                    continue
+                pts = [QPointF(inner.left() + i * dx,
+                               inner.bottom() - min(1.0, vals[i] / y_max) * inner.height())
+                       for i in range(len(vals))]
+                path = self._smooth_path(pts)
+                # 曲线下方渐变填充
+                fill = QPainterPath(path)
+                fill.lineTo(inner.right(), inner.bottom())
+                fill.lineTo(inner.left(), inner.bottom())
+                fill.closeSubpath()
+                grad = QLinearGradient(0, inner.top(), 0, inner.bottom())
+                grad.setColorAt(0.0, fill_color)
+                grad.setColorAt(1.0, QColor(fill_color.red(), fill_color.green(), fill_color.blue(), 0))
+                p.setPen(Qt.NoPen)
+                p.setBrush(QBrush(grad))
+                p.drawPath(fill)
+                pen = QPen(color, 2.0)
+                pen.setCapStyle(Qt.RoundCap)
+                pen.setJoinStyle(Qt.RoundJoin)
+                p.setPen(pen)
+                p.setBrush(Qt.NoBrush)
+                p.drawPath(path)
+                # 头部亮点与呼吸光晕
+                head = pts[-1]
+                pulse = 0.5 + 0.5 * __import__("math").sin(self._phase * 6.28)
+                halo_r = 9 + 4 * pulse
+                halo = QRadialGradient(head, halo_r)
+                halo.setColorAt(0.0, QColor(color.red(), color.green(), color.blue(), 130))
+                halo.setColorAt(1.0, QColor(color.red(), color.green(), color.blue(), 0))
+                p.setPen(Qt.NoPen)
+                p.setBrush(QBrush(halo))
+                p.drawEllipse(head, halo_r, halo_r)
+                p.setPen(QPen(QColor("#ffffff"), 1.4))
+                p.setBrush(color)
+                p.drawEllipse(head, 3.2, 3.2)
+
+        # 底部统计
+        p.setFont(_font(8))
+        p.setPen(QColor("#7d8ea6"))
+        peak_up = human_bps(max(self._up_hist)).replace("B/s", "")
+        peak_down = human_bps(max(self._down_hist)).replace("B/s", "")
+        p.drawText(QRectF(16, h - 34, w - 32, 16), Qt.AlignLeft,
+                   f"60s · 峰值 ↑{peak_up} ↓{peak_down}")
+        p.drawText(QRectF(16, h - 20, w - 32, 14), Qt.AlignLeft,
+                   "点击切换视图 · 纵轴自动缩放")
+        p.setClipping(False)
+        p.end()
+
+    @staticmethod
+    def _round_path(rect, radius):
+        path = QPainterPath()
+        path.addRoundedRect(rect, radius, radius)
+        return path
+
+
+class BottomDragBar(QWidget):
+    """自绘横向拖拉条：纯 QWidget 绘制与交互（拖动、点击轨道、滚轮、键盘、释放惯性），
+    不使用现成的 QScrollBar / QSlider 控件外观。"""
+
+    def __init__(self, scroll_area, parent=None):
+        super().__init__(parent)
+        self._scroll = scroll_area
+        self._sb = scroll_area.horizontalScrollBar()
+        self._hover = False
+        self._dragging = False
+        self._grab_dx = 0.0
+        self._thumb_rect = QRectF()
+        self._vel = 0.0
+        self._last_x = 0.0
+        self._last_t = 0.0
+        self._rubber = 0.0
+        self._press_x = 0.0
+        self.setFixedHeight(18)
+        self.setMouseTracking(True)
+        self.setFocusPolicy(Qt.StrongFocus)
+        self.setToolTip("拖动查看页面右侧内容（滚轮 / ← → / Home / End 亦可）")
+        self._glide = QTimer(self)
+        self._glide.setInterval(16)
+        self._glide.timeout.connect(self._glide_step)
+        self._spring = QTimer(self)
+        self._spring.setInterval(16)
+        self._spring.timeout.connect(self._spring_step)
+        self._sb.rangeChanged.connect(self._sync)
+        self._sb.valueChanged.connect(self._on_value_changed)
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+
+    def _sync(self, *_args):
+        self.update()
+
+    def _on_value_changed(self, *_args):
+        if not self._dragging:
+            self._glide.stop()
+        self.update()
+
+    def _metrics(self):
+        track = QRectF(14, 6, max(1.0, self.width() - 28), 6)
+        mn, mx = self._sb.minimum(), self._sb.maximum()
+        span = max(0, mx - mn)
+        page = max(1, self._sb.pageStep())
+        total = page + span
+        thumb_w = track.width() * (page / total) if total > 0 else track.width()
+        thumb_w = max(56.0, min(track.width(), thumb_w))
+        if span <= 0:
+            thumb_x = track.x() + max(0.0, min(18.0, self._rubber))
+        else:
+            ratio = (self._sb.value() - mn) / span
+            thumb_x = track.x() + (track.width() - thumb_w) * max(0.0, min(1.0, ratio))
+        return track, QRectF(thumb_x, track.y() - 1.5, thumb_w, track.height() + 3.0), span
+
+    def paintEvent(self, event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing, True)
+        track, thumb, span = self._metrics()
+        self._thumb_rect = thumb
+        active = span > 0 or abs(self._rubber) > 0.2
+
+        # 轨道：凹槽 + 顶部细高光
+        p.setPen(Qt.NoPen)
+        if active:
+            p.setBrush(QColor(214, 230, 246, 175))
+        else:
+            p.setBrush(QColor(228, 238, 250, 120))
+        p.drawRoundedRect(track, 3, 3)
+        p.setBrush(QColor(255, 255, 255, 140))
+        p.drawRoundedRect(QRectF(track.x() + 6, track.y() + 1, max(1.0, track.width() - 12), 1), 0.5, 0.5)
+
+        # 滑块光晕 / 投影
+        if self._hover or self._dragging:
+            glow = thumb.adjusted(-3, -3, 3, 3)
+            p.setBrush(QColor(255, 138, 31, 34 if not self._dragging else 52))
+            p.drawRoundedRect(glow, glow.height() / 2, glow.height() / 2)
+
+        grad = QLinearGradient(thumb.left(), 0, thumb.right(), 0)
+        if active:
+            grad.setColorAt(0.0, QColor("#ff8a1f"))
+            grad.setColorAt(0.52, QColor("#ffb057"))
+            grad.setColorAt(1.0, QColor("#38bdf8"))
+        else:
+            grad.setColorAt(0.0, QColor(255, 170, 96, 150))
+            grad.setColorAt(1.0, QColor(125, 197, 242, 150))
+        pen = QPen(QColor(255, 255, 255, 190), 0.9)
+        if self._dragging:
+            pen = QPen(QColor("#ffffff"), 1.4)
+        p.setPen(pen)
+        p.setBrush(QBrush(grad))
+        p.drawRoundedRect(thumb, thumb.height() / 2, thumb.height() / 2)
+
+        # 滑块内部：中段亮线与三枚握持点
+        sheen = QLinearGradient(thumb.left(), thumb.top(), thumb.left(), thumb.bottom())
+        sheen.setColorAt(0.0, QColor(255, 255, 255, 125))
+        sheen.setColorAt(0.45, QColor(255, 255, 255, 24))
+        sheen.setColorAt(1.0, QColor(255, 255, 255, 0))
+        p.setPen(Qt.NoPen)
+        p.setBrush(QBrush(sheen))
+        p.drawRoundedRect(thumb.adjusted(3, 1.2, -3, -thumb.height() / 2 + 0.5),
+                          max(1.0, thumb.height() / 2 - 2), max(1.0, thumb.height() / 2 - 2))
+        cx, cy = thumb.center().x(), thumb.center().y()
+        for offset in (-5.0, 0.0, 5.0):
+            p.setBrush(QColor(255, 255, 255, 215 if active else 150))
+            p.drawEllipse(QPointF(cx + offset, cy), 1.15, 1.15)
+
+        # 两端提示：可滚动时显示淡色箭头刻度
+        if active:
+            p.setBrush(QColor(147, 197, 253, 160))
+            for side in (0, 1):
+                bx = 7.0 if side == 0 else self.width() - 7.0
+                p.drawEllipse(QPointF(bx, cy), 1.3, 1.3)
+        p.end()
+
+    def mousePressEvent(self, event):
+        if event.button() != Qt.LeftButton:
+            super().mousePressEvent(event)
+            return
+        self._glide.stop()
+        self._spring.stop()
+        self.setFocus(Qt.MouseFocusReason)
+        track, thumb, span = self._metrics()
+        x = event.pos().x()
+        if span <= 0:
+            # 内容无需横向滚动时提供轻微回弹手感，松手自动归位
+            self._dragging = True
+            self._press_x = x
+            self._rubber = 0.0
+            self.setCursor(Qt.ClosedHandCursor)
+            self.update()
+            return
+        if thumb.contains(event.pos()):
+            self._grab_dx = x - thumb.left()
+        else:
+            self._grab_dx = thumb.width() / 2.0
+            self._set_thumb_center(x)
+        self._dragging = True
+        self._vel = 0.0
+        self._last_x = x
+        self._last_t = time.monotonic()
+        self.setCursor(Qt.ClosedHandCursor)
+        self.update()
+
+    def _set_thumb_center(self, x):
+        track, thumb, span = self._metrics()
+        if span <= 0:
+            return
+        avail = max(1.0, track.width() - thumb.width())
+        ratio = (x - self._grab_dx - track.x()) / avail
+        ratio = max(0.0, min(1.0, ratio))
+        self._sb.setValue(int(round(self._sb.minimum() + ratio * span)))
+
+    def mouseMoveEvent(self, event):
+        x = event.pos().x()
+        if self._dragging:
+            _track, _thumb, span = self._metrics()
+            if span <= 0:
+                self._rubber = max(-14.0, min(14.0, (x - self._press_x) * 0.45))
+                self.update()
+                return
+            now = time.monotonic()
+            dt = max(0.004, now - self._last_t)
+            self._vel = max(-2500.0, min(2500.0, (x - self._last_x) / dt))
+            self._last_x, self._last_t = x, now
+            self._set_thumb_center(x)
+            return
+        track, thumb, span = self._metrics()
+        over = span > 0 and thumb.adjusted(-4, -4, 4, 4).contains(event.pos())
+        if over != self._hover:
+            self._hover = over
+            self.setCursor(Qt.OpenHandCursor if over else Qt.ArrowCursor)
+            self.update()
+
+    def mouseReleaseEvent(self, event):
+        if event.button() == Qt.LeftButton and self._dragging:
+            self._dragging = False
+            self.setCursor(Qt.OpenHandCursor if self._hover else Qt.ArrowCursor)
+            _track, _thumb, span = self._metrics()
+            if span <= 0:
+                self._spring.start()
+            elif abs(self._vel) > 40:
+                self._glide.start()
+            self.update()
+
+    def _spring_step(self):
+        self._rubber *= 0.72
+        if abs(self._rubber) < 0.25:
+            self._rubber = 0.0
+            self._spring.stop()
+        self.update()
+
+    def _glide_step(self):
+        if self._dragging or abs(self._vel) < 12:
+            self._glide.stop()
+            self._vel = 0.0
+            return
+        track, thumb, span = self._metrics()
+        if span <= 0:
+            self._glide.stop()
+            return
+        delta = self._vel * 0.016 * (span / max(1.0, track.width() - thumb.width()))
+        current = self._sb.value()
+        target = int(round(current + delta))
+        target = max(self._sb.minimum(), min(self._sb.maximum(), target))
+        if target == current:
+            self._glide.stop()
+            self._vel = 0.0
+            return
+        self._sb.setValue(target)
+        self._vel *= 0.86
+        self.update()
+
+    def leaveEvent(self, event):
+        if not self._dragging:
+            self._hover = False
+            self.setCursor(Qt.ArrowCursor)
+            self.update()
+        super().leaveEvent(event)
+
+    def wheelEvent(self, event):
+        delta = event.angleDelta().y() or event.angleDelta().x()
+        if delta == 0:
+            return
+        span = self._sb.maximum() - self._sb.minimum()
+        if span <= 0:
+            return
+        step = max(40, int(self._sb.pageStep() / 8) or 60)
+        self._sb.setValue(self._sb.value() - int(delta / 120.0 * step))
+        event.accept()
+
+    def keyPressEvent(self, event):
+        key = event.key()
+        step = max(40, int(self._sb.pageStep() / 8) or 60)
+        span = self._sb.maximum() - self._sb.minimum()
+        if key == Qt.Key_Left:
+            self._sb.setValue(self._sb.value() - step)
+        elif key == Qt.Key_Right:
+            self._sb.setValue(self._sb.value() + step)
+        elif key == Qt.Key_Home:
+            self._sb.setValue(self._sb.minimum())
+        elif key == Qt.Key_End:
+            self._sb.setValue(self._sb.maximum())
+        elif span > 0:
+            super().keyPressEvent(event)
+
+
+class RoundAvatar(QPushButton):
+    """圆形图片头像（自绘裁切、描边与悬停光环，资源缺失时退回渐变底）。"""
+
+    def __init__(self, size=64, parent=None):
+        super().__init__(parent)
+        self.setObjectName("avatar")
+        self.setFixedSize(size, size)
+        self.setCursor(Qt.PointingHandCursor)
+        self.setFlat(True)
+        self._hover = False
+        self._pix = None
+        path = asset_path("avatar.jpg")
+        if path:
+            pix = QPixmap(path)
+            if not pix.isNull():
+                self._pix = pix
+
+    def enterEvent(self, event):
+        self._hover = True
+        self.update()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event):
+        self._hover = False
+        self.update()
+        super().leaveEvent(event)
+
+    def paintEvent(self, event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing, True)
+        p.setRenderHint(QPainter.SmoothPixmapTransform, True)
+        w, h = self.width(), self.height()
+        ring = 2.0 if not self._hover else 3.0
+        outer = QRectF(1, 1, w - 2, h - 2)
+        inner = outer.adjusted(ring + 1, ring + 1, -ring - 1, -ring - 1)
+        # 外圈渐变描边 + 柔和光晕
+        if self._hover:
+            halo = QRadialGradient(QPointF(w / 2, h / 2), w / 2)
+            halo.setColorAt(0.72, QColor(56, 189, 248, 0))
+            halo.setColorAt(0.90, QColor(56, 189, 248, 70))
+            halo.setColorAt(1.0, QColor(255, 138, 31, 0))
             p.setPen(Qt.NoPen)
             p.setBrush(QBrush(halo))
-            p.drawEllipse(pos, 16, 16)
-            p.setBrush(QColor(color))
-            p.drawEllipse(pos, 4.5, 4.5)
-            p.setPen(QColor("#5b6b82"))
-            p.setFont(_font(8, True))
-            p.drawText(QRectF(pos.x() + 10, pos.y() + 8, 36, 18), Qt.AlignLeft, name)
+            p.drawEllipse(outer)
+        ring_grad = QLinearGradient(0, 0, w, h)
+        ring_grad.setColorAt(0.0, QColor("#ff8a1f"))
+        ring_grad.setColorAt(1.0, QColor("#38bdf8"))
+        p.setPen(Qt.NoPen)
+        p.setBrush(QBrush(ring_grad))
+        p.drawEllipse(outer)
+        # 头像裁剪
+        clip = QPainterPath()
+        clip.addEllipse(inner)
+        p.save()
+        p.setClipPath(clip)
+        if self._pix is not None and not self._pix.isNull():
+            scaled = self._pix.scaled(int(inner.width()), int(inner.height()),
+                                      Qt.KeepAspectRatioByExpanding,
+                                      Qt.SmoothTransformation)
+            p.drawPixmap(int(inner.left() - (scaled.width() - inner.width()) / 2),
+                         int(inner.top() - (scaled.height() - inner.height()) / 2), scaled)
+        else:
+            grad = QLinearGradient(inner.topLeft(), inner.bottomRight())
+            grad.setColorAt(0.0, QColor("#ff8a1f"))
+            grad.setColorAt(1.0, QColor("#38bdf8"))
+            p.fillRect(inner, grad)
+            p.setPen(QColor("#ffffff"))
+            p.setFont(_font(max(10, int(w / 3)), True))
+            p.drawText(inner, Qt.AlignCenter, (self.text() or "U")[:1].upper())
+        if self._hover:
+            p.fillRect(inner, QColor(255, 255, 255, 26))
+        p.restore()
         p.end()
 
 
@@ -756,6 +1569,11 @@ class MainWindow(QWidget):
         self._cur_nav = "home"
         self._bg_net = None
         self._net_mgr = QNetworkAccessManager(self)
+        self._bg_period = "day"
+        self._bg_custom = ""
+        self._flow_up = 0.0
+        self._flow_down = 0.0
+        self._flow_target = (0.0, 0.0)
         self._region = {"restricted": False, "votes": 0, "known": 0, "signals": {}}
         self._region_done = False
         self._region_applied = False
@@ -768,7 +1586,7 @@ class MainWindow(QWidget):
         self.setWindowFlags(Qt.Window | Qt.FramelessWindowHint)
         self.setAttribute(Qt.WA_TranslucentBackground, True)
         self.resize(1100, 780)
-        self.setMinimumSize(1000, 700)
+        self.setMinimumSize(820, 620)
 
         outer = QVBoxLayout(self)
         outer.setContentsMargins(16, 16, 16, 16)
@@ -834,6 +1652,8 @@ class MainWindow(QWidget):
                     self.cfg[key] = value
             except Exception:
                 pass
+        if str(self.cfg.get("nick", "")).strip().lower() == "alice":
+            self.cfg["nick"] = ""                 # 清理旧版默认昵称
         if not str(self.cfg.get("maps", "")).strip():
             self.cfg["maps"] = DEFAULT_MAPS
 
@@ -867,15 +1687,25 @@ class MainWindow(QWidget):
         pix.fill(Qt.transparent)
         p = QPainter(pix)
         p.setRenderHint(QPainter.Antialiasing, True)
+        p.setRenderHint(QPainter.SmoothPixmapTransform, True)
         path = QPainterPath()
         path.addRoundedRect(4, 4, 56, 56, 16, 16)
         grad = QLinearGradient(0, 0, 64, 64)
         grad.setColorAt(0, QColor("#ff8a1f"))
         grad.setColorAt(1, QColor("#38bdf8"))
         p.fillPath(path, grad)
-        p.setPen(QColor("#ffffff"))
-        p.setFont(_font(24, True))
-        p.drawText(pix.rect(), Qt.AlignCenter, "A")
+        avatar_path = asset_path("avatar.jpg")
+        avatar_pix = QPixmap(avatar_path) if avatar_path else QPixmap()
+        if not avatar_pix.isNull():
+            p.setClipPath(path)
+            scaled = avatar_pix.scaled(60, 60, Qt.KeepAspectRatioByExpanding,
+                                       Qt.SmoothTransformation)
+            p.drawPixmap(2 + (60 - scaled.width()) // 2,
+                         2 + (60 - scaled.height()) // 2, scaled)
+        else:
+            p.setPen(QColor("#ffffff"))
+            p.setFont(_font(24, True))
+            p.drawText(pix.rect(), Qt.AlignCenter, "A")
         p.end()
         self.setWindowIcon(QIcon(pix))
         self.tray = QSystemTrayIcon(QIcon(pix), self)
@@ -942,6 +1772,23 @@ class MainWindow(QWidget):
     def _tick_clock(self):
         if hasattr(self, "lbl_time"):
             self.lbl_time.setText(time.strftime("%H:%M"))
+        # 背景随时间动态切换（白天 / 傍晚 / 夜晚），自定义背景优先
+        if not self._bg_custom:
+            period = time_period()
+            if period != self._bg_period:
+                self._apply_time_bg(period, animate=True)
+        # 流量平滑过渡：每秒向最新目标速率靠近，并驱动地图粒子与曲线图
+        if hasattr(self, "world_map") and hasattr(self, "traffic_chart"):
+            tu, td = self._flow_target if self._connected else (0.0, 0.0)
+            k = 0.45 if self._connected else 0.22
+            self._flow_up += (tu - self._flow_up) * k
+            self._flow_down += (td - self._flow_down) * k
+            if abs(self._flow_up) < 1:
+                self._flow_up = 0.0
+            if abs(self._flow_down) < 1:
+                self._flow_down = 0.0
+            self.world_map.set_flow(self._flow_up, self._flow_down, self._connected)
+            self.traffic_chart.add_sample(self._flow_up, self._flow_down)
         if self._region_done and not self._region_applied:
             self._region_applied = True
             self._refresh_access()
@@ -981,10 +1828,9 @@ class MainWindow(QWidget):
 
         ava_row = QHBoxLayout()
         ava_row.setAlignment(Qt.AlignCenter)
-        ava = QPushButton(str(self.cfg.get("nick") or "A")[:1].upper())
-        ava.setObjectName("avatar")
-        ava.setFixedSize(72, 72)
+        ava = RoundAvatar(72)
         ava.setFocusPolicy(Qt.NoFocus)
+        ava.setToolTip("antipole 客户端")
         ava_row.addWidget(ava)
         c.addLayout(ava_row)
         self.login_avatar = ava
@@ -1045,7 +1891,6 @@ class MainWindow(QWidget):
         self.cfg["maps"] = "\n".join(items) if items else DEFAULT_MAPS
         self.cfg["remember"] = bool(self.chk_remember.isChecked())
         self._save_cfg()
-        self.login_avatar.setText((self.cfg.get("nick") or "A")[:1].upper())
         self._refresh_maps()
         self.start_connect(from_login=True)
 
@@ -1138,7 +1983,6 @@ class MainWindow(QWidget):
         self.ed_server.setText(self.cfg.get("server", ""))
         self.ed_token.setText(self.cfg.get("token", ""))
         self.ed_maps.setText(str(self.cfg.get("maps", DEFAULT_MAPS)).replace("\n", " "))
-        self.login_avatar.setText((self.cfg.get("nick") or "A")[:1].upper())
         self.login_lock.setText("客户端账号")
 
     # ---------------- 主框架 ----------------
@@ -1154,14 +1998,11 @@ class MainWindow(QWidget):
         sv = QVBoxLayout(side)
         sv.setContentsMargins(12, 18, 12, 14)
         sv.setSpacing(6)
-        self.avatar_btn = QPushButton("A")
-        self.avatar_btn.setObjectName("avatar")
-        self.avatar_btn.setFixedSize(64, 64)
-        self.avatar_btn.setCursor(Qt.PointingHandCursor)
+        self.avatar_btn = RoundAvatar(64)
         self.avatar_btn.setToolTip("返回主页面")
         self.avatar_btn.clicked.connect(lambda: self.navigate("home"))
         sv.addWidget(self.avatar_btn, 0, Qt.AlignHCenter)
-        self.side_nick = _label(self.cfg.get("nick") or "alice", "subText")
+        self.side_nick = _label(self.cfg.get("nick") or "本机用户", "subText")
         self.side_nick.setAlignment(Qt.AlignCenter)
         sv.addWidget(self.side_nick)
         sv.addSpacing(8)
@@ -1205,11 +2046,14 @@ class MainWindow(QWidget):
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
         scroll.setFrameShape(QFrame.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)   # 底部改用自绘拖拉条
         scroll.setStyleSheet("QScrollArea { background: transparent; border: none; }"
                              "QScrollArea > QWidget > QWidget { background: transparent; }")
         self.pages = QStackedWidget()
         scroll.setWidget(self.pages)
-        cv.addWidget(scroll)
+        cv.addWidget(scroll, 1)
+        self.bottom_drag = BottomDragBar(scroll)
+        cv.addWidget(self.bottom_drag)
         self.home_page = self._build_home()
         self.dns_page = self._build_dns()
         self.tunnel_page = self._build_tunnel()
@@ -1245,12 +2089,14 @@ class MainWindow(QWidget):
         card.setObjectName("rowCard")
         card.setStyleSheet("QFrame#rowCard { background: #ffffff; border: 1px solid #dcebfa; border-radius: 14px; }")
         v = QVBoxLayout(card)
-        v.setContentsMargins(16, 12, 16, 12)
-        v.setSpacing(4)
+        v.setContentsMargins(14, 10, 14, 10)
+        v.setSpacing(3)
         v.addWidget(_label(key, "cardKey"))
         val = _label(val_text, val_style)
+        val.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         v.addWidget(val)
         sublab = _label(sub, "hintText")
+        sublab.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         v.addWidget(sublab)
         return card, val, sublab
 
@@ -1267,25 +2113,38 @@ class MainWindow(QWidget):
         for c in (c1, c2, c3, c4):
             stats.addWidget(c, 1)
         lay.addLayout(stats)
+        body = QHBoxLayout()
+        body.setSpacing(12)
         self.world_map = WorldMapWidget()
-        lay.addWidget(self.world_map)
-        foot = QHBoxLayout()
-        foot.setSpacing(18)
-        foot.addWidget(_label("当前网速：", "subText"))
+        body.addWidget(self.world_map, 1)
+        self.traffic_chart = TrafficChart()
+        body.addWidget(self.traffic_chart)
+        lay.addLayout(body)
+        foot_card = QFrame()
+        foot_card.setObjectName("rowCard")
+        foot = QHBoxLayout(foot_card)
+        foot.setContentsMargins(14, 8, 12, 8)
+        foot.setSpacing(10)
+        foot.addWidget(_label("当前网速", "subText"))
         self.lbl_foot_speed = _label("-", "subText")
         self.lbl_foot_speed.setStyleSheet("color:#ea6a0a; font-weight:bold;")
         foot.addWidget(self.lbl_foot_speed)
-        foot.addWidget(_label("当前公网地址：", "subText"))
+        sep = QFrame()
+        sep.setFixedSize(1, 16)
+        sep.setStyleSheet("background:#e2eefb; border:none;")
+        foot.addWidget(sep)
+        foot.addWidget(_label("公网地址", "subText"))
         self.lbl_foot_addr = _label(self._ip6, "subText")
         self.lbl_foot_addr.setStyleSheet("color:#0369a1; font-family: Consolas; font-weight:bold;")
-        foot.addWidget(self.lbl_foot_addr)
+        self.lbl_foot_addr.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        self.lbl_foot_addr.setMinimumWidth(120)
+        foot.addWidget(self.lbl_foot_addr, 1)
         copy_btn = QPushButton("复制")
         copy_btn.setObjectName("ghost")
         copy_btn.setCursor(Qt.PointingHandCursor)
         copy_btn.clicked.connect(lambda: self._copy(self.lbl_foot_addr.text(), "已复制公网地址"))
         foot.addWidget(copy_btn)
-        foot.addStretch(1)
-        foot.addWidget(_label("时间：", "subText"))
+        foot.addWidget(_label("时间", "subText"))
         self.lbl_time = _label("", "subText")
         self.lbl_time.setStyleSheet("color:#0369a1; font-weight:bold;")
         foot.addWidget(self.lbl_time)
@@ -1294,7 +2153,7 @@ class MainWindow(QWidget):
         self.home_conn_btn.setCursor(Qt.PointingHandCursor)
         self.home_conn_btn.clicked.connect(self._toggle_connection)
         foot.addWidget(self.home_conn_btn)
-        lay.addLayout(foot)
+        lay.addWidget(foot_card)
         lay.addWidget(_label("配置保存在程序同目录 antipole-tunnel-gui.json，下次打开自动回填", "hintText"))
         lay.addStretch(1)
         return w
@@ -1352,19 +2211,14 @@ class MainWindow(QWidget):
         rl.setContentsMargins(14, 10, 14, 10)
         self.chk_renew = QCheckBox("证书自动续期")
         self.chk_renew.setChecked(bool(self.cfg.get("renew", False)))
-        self.chk_renew.setFixedWidth(170)
+        self.chk_renew.setFixedWidth(150)
         rl.addWidget(self.chk_renew)
         rl.addWidget(_label("剩余不足", "subText"))
         self.ed_renew_days = QLineEdit(str(self.cfg.get("renew_days", 30)))
-        self.ed_renew_days.setFixedWidth(64)
+        self.ed_renew_days.setFixedWidth(58)
         rl.addWidget(self.ed_renew_days)
-        rl.addWidget(_label("天时自动重签（连接期间每 12 小时检查一次）", "subText"))
+        rl.addWidget(_label("天自动重签（每 12 小时检查）", "subText"))
         rl.addStretch(1)
-        btn = QPushButton("打开证书目录")
-        btn.setObjectName("ghost")
-        btn.setCursor(Qt.PointingHandCursor)
-        btn.clicked.connect(self._open_cert_dir)
-        rl.addWidget(btn)
         cv.addWidget(row)
 
         lay.addWidget(card)
@@ -1513,6 +2367,8 @@ class MainWindow(QWidget):
             rl.addWidget(tag)
             val = _label(self._map_desc(item), "rowVal")
             val.setStyleSheet("font-family: Consolas; font-weight: bold;")
+            val.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+            val.setToolTip(self._map_desc(item))
             rl.addWidget(val, 1)
             btn_copy = QPushButton("复制")
             btn_copy.setObjectName("ghost")
@@ -1718,10 +2574,11 @@ class MainWindow(QWidget):
         self.ed_set_account = QLineEdit(self.cfg.get("server", ""))
         self.ed_set_account.setPlaceholderText("接入地址")
         field("您的接入地址", self.ed_set_account)
-        self.ed_set_nick = QLineEdit(self.cfg.get("nick", "alice"))
+        self.ed_set_nick = QLineEdit(self.cfg.get("nick", ""))
+        self.ed_set_nick.setPlaceholderText("可选：显示在侧边栏的昵称")
         field("您的昵称及签名", self.ed_set_nick)
         self.ed_set_bg = QLineEdit(self.cfg.get("bg", ""))
-        self.ed_set_bg.setPlaceholderText("本地图片路径或 https 背景图地址（留空用默认渐变）")
+        self.ed_set_bg.setPlaceholderText("留空则按时间自动切换（白天 / 傍晚 / 夜晚）；可填本地图片或 https 地址覆盖")
         field("背景图地址", self.ed_set_bg)
 
         cv.addWidget(_label("偏好设置", "subText"))
@@ -1761,44 +2618,60 @@ class MainWindow(QWidget):
 
     def _save_settings(self):
         self.cfg["server"] = self.ed_set_account.text().strip()
-        self.cfg["nick"] = self.ed_set_nick.text().strip() or "alice"
+        self.cfg["nick"] = self.ed_set_nick.text().strip()
         self.cfg["bg"] = self.ed_set_bg.text().strip()
         self._save_cfg()
-        self.side_nick.setText(self.cfg["nick"])
-        self.avatar_btn.setText(self.cfg["nick"][:1].upper())
-        self.login_avatar.setText(self.cfg["nick"][:1].upper())
+        self.side_nick.setText(self.cfg["nick"] or "本机用户")
         self.ed_server.setText(self.cfg["server"])
-        self._apply_bg(self.cfg["bg"])
+        if self.cfg["bg"]:
+            self._apply_bg(self.cfg["bg"])
+        else:
+            self._apply_time_bg(time_period(), animate=True)
         self.toast("设置已保存")
+
+    def _apply_time_bg(self, period: str, animate=True):
+        """按时间段加载内置背景（白天 / 傍晚 / 夜晚），跨时段时淡入过渡。"""
+        path = asset_path(BG_ASSETS.get(period, BG_ASSETS["day"]))
+        pix = QPixmap(path) if path else QPixmap()
+        self.backdrop.set_bg_pixmap(pix if not pix.isNull() else None,
+                                    period=period, animate=animate)
+        self._bg_period = period
+        self._bg_custom = ""
 
     def _apply_bg(self, source):
         self.backdrop.set_bg_source(source)
-        pix = None
         src = (source or "").strip()
-        if src and not src.lower().startswith("http"):
-            path = Path(src)
-            if path.is_file():
-                pix = QPixmap(str(path))
-        elif src.lower().startswith("http"):
+        if not src:
+            self._apply_time_bg(time_period(), animate=True)
+            return
+        self._bg_custom = src
+        path = Path(src)
+        if path.is_file():
+            pix = QPixmap(str(path))
+            self.backdrop.set_bg_pixmap(pix if not pix.isNull() else None,
+                                        period=self._bg_period, animate=True)
+            return
+        if src.lower().startswith("http"):
             self._fetch_bg(src)
             return
-        self.backdrop.set_bg_pixmap(pix)
+        self.backdrop.set_bg_pixmap(None, period=self._bg_period, animate=False)
 
     def _fetch_bg(self, url):
         req = QNetworkRequest(self._to_url(url))
         reply = self._net_mgr.get(req)
-        reply.finished.connect(lambda: self._on_bg_fetched(reply))
+        reply.finished.connect(lambda r=reply, u=url: self._on_bg_fetched(r, u))
 
     @staticmethod
     def _to_url(text):
         from PyQt5.QtCore import QUrl
         return QUrl(text)
 
-    def _on_bg_fetched(self, reply):
-        if reply.error() == QNetworkReply.NoError:
+    def _on_bg_fetched(self, reply, url=""):
+        if reply.error() == QNetworkReply.NoError and self._bg_custom == url:
             pix = QPixmap()
             pix.loadFromData(reply.readAll())
-            self.backdrop.set_bg_pixmap(pix)
+            self.backdrop.set_bg_pixmap(pix if not pix.isNull() else None,
+                                        period=self._bg_period, animate=True)
         reply.deleteLater()
 
     # ---------------- 运行状态 ----------------
@@ -1965,8 +2838,11 @@ class MainWindow(QWidget):
         if hasattr(self, "lbl_home_state"):
             self.lbl_home_state.setText("已连接" if connected else "未连接")
             addr = self._ip6 if connected else "-"
-            self.lbl_home_ipsub.setText(f"公网地址：{addr}")
+            short = addr if len(addr) <= 17 else addr[:7] + "…" + addr[-9:]
+            self.lbl_home_ipsub.setText(f"地址：{short}")
+            self.lbl_home_ipsub.setToolTip(addr)
             self.lbl_foot_addr.setText(addr)
+            self.lbl_foot_addr.setToolTip(addr)
             self.lbl_st_tunnel.setText("运行中" if connected else "未连接")
             self.lbl_st_ip.setText(addr)
             self.ed_set_ip.setText(addr)
@@ -1978,6 +2854,12 @@ class MainWindow(QWidget):
             self.home_conn_btn.setObjectName("outlineBtn" if connected else "primary")
             self.home_conn_btn.style().unpolish(self.home_conn_btn)
             self.home_conn_btn.style().polish(self.home_conn_btn)
+        if hasattr(self, "traffic_chart"):
+            self.traffic_chart.set_active(connected)
+        if hasattr(self, "world_map"):
+            self.world_map.set_flow(self._flow_up, self._flow_down, connected)
+        if not connected:
+            self._flow_target = (0.0, 0.0)
         self._refresh_access()
 
     def _focus_worker(self, from_login):
@@ -2097,23 +2979,31 @@ class MainWindow(QWidget):
             "active": m.group(2),
             "up": m.group(3),
             "down": m.group(4),
+            "up_bps": parse_rate(m.group(3)),
+            "down_bps": parse_rate(m.group(4)),
             "total": f"↑{m.group(5)}  ↓{m.group(6)}",
             "rtt": m.group(7) or "",
             "sla": m.group(8) + "%",
-            "rate": f"↑ {m.group(3)}  ↓ {m.group(4)}",
+            "rate": f"↑{m.group(3)} ↓{m.group(4)}",
         }
+        self._flow_target = (self._stats["up_bps"], self._stats["down_bps"])
 
     def _sync_stats_labels(self):
         s = self._stats
         if hasattr(self, "lbl_home_rate"):
-            self.lbl_home_rate.setText(s.get("rate", "↑ -  ↓ -"))
+            self.lbl_home_rate.setText(s.get("rate", "↑- ↓-"))
             rtt = s.get("rtt", "")
-            self.lbl_home_ratesub.setText("每 10 秒刷新" + (f" · RTT {rtt}" if rtt else ""))
+            self.lbl_home_ratesub.setText("每 10 秒" + (f" · RTT {rtt}" if rtt else "刷新"))
+            self.lbl_home_rate.setToolTip(s.get("rate", ""))
             self.lbl_home_active.setText(s.get("active", "-"))
             self.lbl_home_activesub.setText(f"端口映射：{len(self._map_items())} 个")
             self.lbl_home_total.setText(s.get("total", "-"))
             self.lbl_home_totalsub.setText(f"SLA：{s.get('sla', '-')}")
             self.lbl_foot_speed.setText(s.get("up", "-") + " / " + s.get("down", "-"))
+            addr = self._ip6 if self._connected else "-"
+            short = addr if len(addr) <= 17 else addr[:7] + "…" + addr[-9:]
+            self.lbl_home_ipsub.setText(f"地址：{short}")
+            self.lbl_home_ipsub.setToolTip(addr)
             self.lbl_st_active.setText(s.get("active", "0"))
             self.lbl_st_sla.setText(s.get("sla", "-"))
 
@@ -2173,5 +3063,11 @@ if __name__ == "__main__":
         print(f"  地区判断   : 中国 IP 段 {len(nets)} 条，"
               f"1.0.1.1={'中国' if _is_cn_ip('1.0.1.1') else '非中国'}，"
               f"8.8.8.8={'中国' if _is_cn_ip('8.8.8.8') else '非中国'}")
+        land = load_world_land()
+        print(f"  世界地图   : 陆地轮廓 {len(land)} 块 / {sum(len(x) for x in land)} 点")
+        for period, name in BG_ASSETS.items():
+            print(f"  时段背景   : {period}({BG_PERIOD_LABELS[period]}) → "
+                  f"{'已内置' if asset_path(name) else '缺失'}；当前时段={time_period()}")
+        print(f"  头像资源   : {'已内置' if asset_path('avatar.jpg') else '缺失'}")
         sys.exit(0)
     sys.exit(run_gui())
