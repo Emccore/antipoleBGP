@@ -173,6 +173,23 @@ def add_node(cfg_path: Path, cfg: dict, args) -> int:
     if not host:
         print("必须指定从节点主机名或公网地址")
         return 1
+    try:
+        ipaddress.ip_address(host)
+    except ValueError:
+        if not re.match(r"^(?=.{1,253}$)(?!-)[A-Za-z0-9-]{1,63}(?<!-)(?:\.(?!-)[A-Za-z0-9-]{1,63}(?<!-))*$", host):
+            print("从节点地址必须是合法 IP 或主机名（不允许空格、引号、换行和特殊字符）")
+            return 1
+    remote = str(getattr(args, "remote", "") or "").strip()
+    if remote and not re.match(r"^(?:[A-Za-z0-9._-]+@)?[A-Za-z0-9\[][A-Za-z0-9.:\-\[\]]*$", remote):
+        print("--remote 格式非法，应为 user@host 或 host")
+        return 1
+    ssh_port = int(getattr(args, "ssh_port", 22) or 22)
+    if not (1 <= ssh_port <= 65535):
+        print("--ssh-port 必须在 1-65535 之间")
+        return 1
+    if getattr(args, "share", 0) and not (1 <= int(args.share) <= 100):
+        print("--share 必须在 1-100 之间")
+        return 1
     replicas = [dict(r) for r in (sc.get("replicas") or [])]
     if any(str(r.get("name", "")).lower() == name.lower() for r in replicas):
         print(f"从节点名称已存在：{name}")
@@ -249,9 +266,7 @@ WantedBy=multi-user.target
     if script_ok:
         shutil.copy2(script, bundle / "scrub-cluster.py")
 
-    remote = str(getattr(args, "remote", "") or "").strip()
     if remote:
-        remote_dir = bundle / "remote-tls"
         files = [
             (bundle / "scrub-cluster.py", "/root/antipole/scrub-cluster.py"),
             (bundle / "scrub-replica.json", "/root/antipole/scrub-replica.json"),
@@ -263,8 +278,7 @@ WantedBy=multi-user.target
                 (bundle / "node.crt", "/etc/antipole/scrub-tls/node.crt"),
                 (bundle / "node.key", "/etc/antipole/scrub-tls/node.key"),
             ]
-        ok, err = _remote_deploy(remote, int(getattr(args, "ssh_port", 22) or 22),
-                                 "antipole-scrub-replica", bundle, files)
+        ok, err = _remote_deploy(remote, ssh_port, "antipole-scrub-replica", bundle, files)
         if not ok:
             print(f"远程自动部署失败：{err}")
             print(f"安装包已生成：{bundle}（配置主节点未修改）")

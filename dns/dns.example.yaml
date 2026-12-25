@@ -45,8 +45,8 @@ listen:
     listens:                        # 对外 DoT 及备用端口，每条格式 [地址]:端口
       - "[2001:db8::2]:853"
       - "[2001:db8::2]:25353"
-      - "[abgp.2008828.xyz]:853"
-      - "[abgp.2008828.xyz]:25353"
+      - "[2001:db8::1]:853"
+      - "[2001:db8::1]:25353"
 
 # WireGuard 内网 DNS（unbound，dns64），由 dnsctl 渲染 /etc/unbound/antipole.conf
 wg:

@@ -857,7 +857,7 @@ func (relay *Relay) servePublic(pub *publicConn) {
 // 不进入用户隧道，也不向公网回包；60s 无数据或对端关闭即结束。
 func (relay *Relay) runDivert(pub *publicConn, addr string) {
 	defer pub.conn.Close()
-	dialer := &net.Dialer{Timeout: 1500 * time.Millisecond}
+	dialer := &net.Dialer{Timeout: 3 * time.Second}
 	var conn net.Conn
 	var err error
 	if relay.scrubTLS != nil {

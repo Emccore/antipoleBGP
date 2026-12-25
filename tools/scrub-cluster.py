@@ -27,6 +27,7 @@
 """
 import argparse
 import asyncio
+import hmac
 import json
 import os
 import random
@@ -470,7 +471,17 @@ async def master_main(cfg: dict, config_path: str):
         await relay(reader, writer, ur, uw, bucket)
         counters["normal_bytes"] += bucket["up"] + bucket["down"]
 
+    def cert_cn(writer) -> str:
+        cert = writer.get_extra_info("peercert") or {}
+        for rdn in cert.get("subject", ()):
+            for key, value in rdn:
+                if key == "commonName":
+                    return str(value)
+        return ""
+
     async def handle_control(reader, writer):
+        authed_name = ""
+        peer_cn = cert_cn(writer) if control_ssl is not None else ""
         try:
             while True:
                 line = await reader.readline()
@@ -485,12 +496,22 @@ async def master_main(cfg: dict, config_path: str):
                 if item is None:
                     continue
                 if msg.get("type") == "hello":
-                    if control_token and str(msg.get("token") or "") != control_token:
+                    # mTLS 客户端证书 CN 必须与所声明从节点身份一致，防止节点互相冒充
+                    if control_ssl is not None:
+                        allowed_cn = {name.lower(), f"antipole-scrub-{name}".lower()}
+                        if peer_cn.lower() not in allowed_cn:
+                            log("master", f"拒绝从节点 {name} 注册：客户端证书身份不匹配（CN={peer_cn or '空'}）")
+                            break
+                    token = str(msg.get("token") or "")
+                    if control_token and not hmac.compare_digest(token, control_token):
                         log("master", f"拒绝从节点 {name} 注册：控制令牌不匹配")
                         break
+                    authed_name = name
                     item["last_seen"] = time.time()
                     log("master", f"从节点 {name} 接入（share {item['share']:.2f}%）")
                 elif msg.get("type") == "stats":
+                    if authed_name != name:
+                        continue
                     item["last_seen"] = time.time()
                     item["conns"] = int(msg.get("conns", 0))
                     item["bytes"] = int(msg.get("bytes", 0))
