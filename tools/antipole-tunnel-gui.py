@@ -23,6 +23,7 @@ import base64
 import importlib.util
 import ipaddress
 import json
+import math
 import os
 import queue
 import re
@@ -53,7 +54,7 @@ DEFAULT_CFG = {
     "lang": "ZH-CN",
     "remember": True,
 }
-__version__ = "1.5"
+__version__ = "1.6"
 
 BG_ASSETS = {"day": "bg-day.jpg", "dusk": "bg-dusk.jpg", "night": "bg-night.jpg"}
 BG_PERIOD_LABELS = {"day": "白天", "dusk": "傍晚", "night": "夜晚"}
@@ -367,9 +368,9 @@ def _browser_cn_cookie() -> bool:
 
 
 def _probe_ip_country():
-    """经 HTTP 获取本机出口 IP 的国别（失败返回 None）。"""
+    """经 HTTP 获取本机出口 IP 的国别与大致经纬度（失败返回 None）。"""
     apis = (
-        ("http://ip-api.com/json/?fields=countryCode,query", "json"),
+        ("http://ip-api.com/json/?fields=countryCode,query,lat,lon,city,regionName,country", "json"),
         ("https://whois.pconline.com.cn/ipJson.jsp?json=true", "pconline"),
     )
     for url, kind in apis:
@@ -379,20 +380,30 @@ def _probe_ip_country():
             text = raw.decode("gbk" if kind == "pconline" else "utf-8", errors="ignore")
             if kind == "json":
                 data = json.loads(text)
-                return data.get("query", ""), (data.get("countryCode", "").upper() == "CN")
+                ip = data.get("query", "")
+                cc = str(data.get("countryCode", "")).upper()
+                geo = {"ip": ip, "cc": cc, "country": data.get("country", ""),
+                       "city": data.get("city", ""), "region": data.get("regionName", ""),
+                       "lat": data.get("lat"), "lon": data.get("lon")}
+                try:
+                    geo["lat"] = float(geo["lat"])
+                    geo["lon"] = float(geo["lon"])
+                except (TypeError, ValueError):
+                    geo["lat"] = geo["lon"] = None
+                return ip, (cc == "CN"), geo
             m = re.search(r'"ip"\s*:\s*"([^"]+)"', text)
             pro = re.search(r'"pro"\s*:\s*"([^"]*)"', text)
             ip = m.group(1) if m else ""
-            return ip, (bool(pro and pro.group(1)) or "中国" in text)
+            return ip, (bool(pro and pro.group(1)) or "中国" in text), None
         except Exception:
             continue
-    return "", None
+    return "", None, None
 
 
 def detect_region() -> dict:
     """三路判断：IP 国别、WebRTC 出口、浏览器 Cookie 与系统区域。"""
     signals = {}
-    ip_value, ip_cn = _probe_ip_country()
+    ip_value, ip_cn, ip_geo = _probe_ip_country()
     ip_cn_zh = "中国" if ip_cn else "非中国" if ip_cn is False else "未知"
     ip_cn_en = "China" if ip_cn else "not China" if ip_cn is False else "unknown"
     signals["ip"] = {"cn": bool(ip_cn), "known": ip_cn is not None,
@@ -423,7 +434,8 @@ def detect_region() -> dict:
     votes = sum(1 for v in signals.values() if v["cn"])
     known = sum(1 for v in signals.values() if v["known"])
     restricted = votes >= 2
-    return {"restricted": restricted, "votes": votes, "known": known, "signals": signals}
+    return {"restricted": restricted, "votes": votes, "known": known, "signals": signals,
+            "client": ip_geo or {}}
 
 
 class Options:
@@ -803,18 +815,23 @@ class Spinner(QWidget):
 
 
 class WorldMapWidget(QWidget):
-    """主页面真实世界地图：Natural Earth 陆地轮廓 + 经纬网 + 节点弧线与动态流量粒子。"""
+    """主页面网络路径地图：本地 → ATL 隧道接入 → 网络出口，上行与下行独立流向。"""
 
-    NODES = (("SG", 103.8, 1.35, "#5e72e4"),
-             ("HK", 114.2, 22.3, "#fb6340"),
-             ("JP", 139.7, 35.7, "#5e72e4"))
-    ARCS = ((0, 1, "#5e72e4"), (0, 2, "#5e72e4"), (1, 2, "#fb6340"))
+    INGRESS = (-84.3880, 33.7490)        # 当前部署的隧道接入节点（Vultr Atlanta）
+    EGRESS = (-28.0, 39.0)               # 逻辑出口：IPv6 经 BGP 直出，IPv4 经 WARP
+    FALLBACK_LOCAL = (35.0, 104.0, "")   # 地区探测失败时的本地近似位置（lat, lon）
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self._land = load_world_land()
-        self._phase = 0.0
-        self._flow = 0.0
+        self._local_lat, self._local_lon, self._local_cc = self.FALLBACK_LOCAL
+        self._local_ip = ""
+        self._up_bps = 0.0
+        self._down_bps = 0.0
+        self._up_factor = 0.0
+        self._down_factor = 0.0
+        self._phase_up = 0.0
+        self._phase_down = 0.0
         self._active = False
         self.setMinimumHeight(280)
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
@@ -829,20 +846,54 @@ class WorldMapWidget(QWidget):
         self._timer.stop()
         super().hideEvent(event)
 
-    def _tick(self):
-        # 有流量时粒子更快，空闲时缓慢呼吸，避免页面死板
-        speed = 0.006 + self._flow * 0.028
-        self._phase = (self._phase + speed) % 1.0
+    def set_local_geo(self, geo):
+        """应用地区探测得到的本地出口大致经纬度，数据无效时保持原位置。"""
+        if not isinstance(geo, dict):
+            return
+        try:
+            lat = float(geo.get("lat"))
+            lon = float(geo.get("lon"))
+        except (TypeError, ValueError):
+            return
+        if not (-90.0 <= lat <= 90.0 and -180.0 <= lon <= 180.0):
+            return
+        self._local_lat, self._local_lon = lat, lon
+        self._local_cc = str(geo.get("cc") or geo.get("countryCode") or "").upper()
+        self._local_ip = str(geo.get("ip") or "")
         self.update()
 
-    def set_flow(self, up_bps: float, down_bps: float, active: bool):
+    @staticmethod
+    def _visual_factor(bps):
+        """把真实字节速率映射到视觉速度：4KB/s 起可见，8MB/s 达到满速。"""
+        if bps <= 1.0:
+            return 0.0
+        return max(0.0, min(1.0, math.log10(1.0 + bps / 2048.0)
+                            / math.log10(1.0 + 8 * 1024 * 1024 / 2048.0)))
+
+    def set_flow(self, up_bps, down_bps, active):
         self._active = bool(active)
-        if active:
-            # 1MB/s 约达到满速视觉，超过后保持最高速度
-            self._flow = max(0.0, min(1.0, (up_bps + down_bps) / (2 * 1024 * 1024)))
+        if self._active:
+            self._up_bps = max(0.0, float(up_bps or 0.0))
+            self._down_bps = max(0.0, float(down_bps or 0.0))
         else:
-            self._flow = 0.0
+            self._up_bps = 0.0
+            self._down_bps = 0.0
+        self._up_factor = self._visual_factor(self._up_bps)
+        self._down_factor = self._visual_factor(self._down_bps)
         self.update()
+
+    def _tick(self):
+        # 只有真实存在流量的方向才推进粒子；未连接或零速率不做装饰性动画
+        moved = False
+        if self._active:
+            if self._up_bps > 0:
+                self._phase_up = (self._phase_up + 0.004 + 0.030 * self._up_factor) % 1.0
+                moved = True
+            if self._down_bps > 0:
+                self._phase_down = (self._phase_down + 0.004 + 0.030 * self._down_factor) % 1.0
+                moved = True
+        if moved:
+            self.update()
 
     def _map_frame(self, w, h):
         area = QRectF(18, 40, max(10, w - 36), max(10, h - 62))
@@ -857,6 +908,72 @@ class WorldMapWidget(QWidget):
 
         return QRectF(ox, oy, mw, mh), proj, scale
 
+    @staticmethod
+    def _arc(a, b, bend, bounds=None):
+        """按行进方向生成向上拱起的二次贝塞尔路径，控制点不越出地图区域。"""
+        mid = QPointF((a.x() + b.x()) / 2.0, (a.y() + b.y()) / 2.0)
+        dx, dy = b.x() - a.x(), b.y() - a.y()
+        length = math.hypot(dx, dy) or 1.0
+        nx, ny = -dy / length, dx / length
+        if ny > 0:
+            nx, ny = -nx, -ny
+        cx, cy = mid.x() + nx * bend, mid.y() + ny * bend
+        if bounds is not None:
+            cx = max(bounds.left() + 6.0, min(bounds.right() - 6.0, cx))
+            cy = max(bounds.top() + 14.0, min(bounds.bottom() - 6.0, cy))
+        path = QPainterPath(a)
+        path.quadTo(QPointF(cx, cy), b)
+        return path
+
+    @staticmethod
+    def _draw_arrow(p, path, t, color):
+        """在路径上绘制方向箭头，静态时也能看清上行与下行方向。"""
+        pt = path.pointAtPercent(t)
+        prev = path.pointAtPercent(max(0.0, t - 0.015))
+        ang = math.atan2(pt.y() - prev.y(), pt.x() - prev.x())
+        size = 5.0
+        cos_a, sin_a = math.cos(ang), math.sin(ang)
+        tip = QPointF(pt.x() + cos_a * size, pt.y() + sin_a * size)
+        back = QPointF(pt.x() - cos_a * size * 0.7, pt.y() - sin_a * size * 0.7)
+        nx, ny = -sin_a, cos_a
+        tri = QPainterPath(tip)
+        tri.lineTo(QPointF(back.x() + nx * size * 0.72, back.y() + ny * size * 0.72))
+        tri.lineTo(QPointF(back.x() - nx * size * 0.72, back.y() - ny * size * 0.72))
+        tri.closeSubpath()
+        p.setPen(Qt.NoPen)
+        p.setBrush(QColor(color.red(), color.green(), color.blue(), 205))
+        p.drawPath(tri)
+
+    @staticmethod
+    def _draw_stream(p, path, color, phase, factor, primary):
+        """沿路径绘制与真实速率正相关的流向粒子与拖尾。"""
+        if factor <= 0.0:
+            return
+        count = (2 + int(round(3.0 * factor))) if primary else (1 + int(round(2.0 * factor)))
+        dot_r = (1.9 + 1.2 * factor) if primary else (1.5 + 0.9 * factor)
+        steps = 4
+        delta = 0.009 + 0.010 * factor
+        for k in range(count):
+            t = (phase + k / count) % 1.0
+            head = path.pointAtPercent(t)
+            prev = head
+            for step in range(1, steps + 1):
+                tt = t - step * delta
+                if tt <= 0.0:
+                    break
+                cur = path.pointAtPercent(tt)
+                alpha = max(12, int(125 * (1.0 - step / (steps + 1.0))))
+                pen = QPen(QColor(color.red(), color.green(), color.blue(), alpha),
+                           max(1.2, dot_r * 0.9))
+                pen.setCapStyle(Qt.RoundCap)
+                p.setPen(pen)
+                p.setBrush(Qt.NoBrush)
+                p.drawLine(prev, cur)
+                prev = cur
+            p.setPen(Qt.NoPen)
+            p.setBrush(QColor(color))
+            p.drawEllipse(head, dot_r, dot_r)
+
     def paintEvent(self, event):
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing, True)
@@ -868,15 +985,24 @@ class WorldMapWidget(QWidget):
         p.drawRoundedRect(r, 8, 8)
         p.setClipPath(self._round_path(r, 8))
 
-        # 标题与数据来源（简洁文字，不用装饰胶囊）
+        up_color = QColor("#fb6340")
+        down_color = QColor("#5e72e4")
+
+        # 标题与上下行图例
         p.setPen(QColor("#32325d"))
         p.setFont(_font(10, True))
-        p.drawText(QRectF(16, 10, 220, 22), Qt.AlignLeft | Qt.AlignVCenter,
-                   T("全球节点", "Global nodes"))
-        p.setFont(_font(8))
-        p.setPen(QColor("#7b879b"))
-        p.drawText(QRectF(w - 230, 10, 214, 22), Qt.AlignRight | Qt.AlignVCenter,
-                   T("Natural Earth 等距圆柱投影", "Natural Earth equirectangular"))
+        p.drawText(QRectF(16, 10, 180, 22), Qt.AlignLeft | Qt.AlignVCenter,
+                   T("网络路径", "Network path"))
+        p.setFont(_font(8, True))
+        up_legend = T("↑ 上行", "↑ Upload")
+        down_legend = T("↓ 下行", "↓ Download")
+        fm = p.fontMetrics()
+        wu, wd = fm.width(up_legend), fm.width(down_legend)
+        lx = w - 16 - wu - wd - 14
+        p.setPen(up_color)
+        p.drawText(QRectF(lx, 10, wu + 2, 22), Qt.AlignLeft | Qt.AlignVCenter, up_legend)
+        p.setPen(down_color)
+        p.drawText(QRectF(lx + wu + 14, 10, wd + 2, 22), Qt.AlignLeft | Qt.AlignVCenter, down_legend)
 
         map_rect, proj, scale = self._map_frame(w, h)
         # 海洋底色面板（Argon 浅灰蓝，不用渐变）
@@ -917,77 +1043,92 @@ class WorldMapWidget(QWidget):
                 path.closeSubpath()
                 p.drawPath(path)
 
-        # 节点坐标与弧线
-        pts = [proj(lon, lat) for _n, lon, lat, _c in self.NODES]
-        arcs = []
-        for i, j, color in self.ARCS:
-            a, b = pts[i], pts[j]
-            ctrl = QPointF((a.x() + b.x()) / 2.0,
-                           min(a.y(), b.y()) - max(26.0, map_rect.height() * 0.20))
-            path = QPainterPath(a)
-            path.quadTo(ctrl, b)
-            base = QColor(color)
-            arcs.append((path, base))
-            base_pen = QPen(base, 1.4, Qt.DashLine)
-            base_pen.setDashPattern([4, 5])
-            base_pen.setColor(QColor(base.red(), base.green(), base.blue(), 120))
-            p.setPen(base_pen)
-            p.setBrush(Qt.NoBrush)
+        local_pt = proj(self._local_lon, self._local_lat)
+        atl_pt = proj(*self.INGRESS)
+        out_pt = proj(*self.EGRESS)
+
+        # 通道弧线：本地到 ATL 为隧道，ATL 到出口为 BGP / WARP 出网
+        tunnel_bend = max(28.0, min(64.0, map_rect.height() * 0.21))
+        egress_bend = max(16.0, min(36.0, map_rect.height() * 0.11))
+        up_tunnel = self._arc(local_pt, atl_pt, tunnel_bend + 7.0, map_rect)
+        down_tunnel = self._arc(atl_pt, local_pt, tunnel_bend - 7.0, map_rect)
+        up_egress = self._arc(atl_pt, out_pt, egress_bend + 5.0, map_rect)
+        down_egress = self._arc(out_pt, atl_pt, egress_bend - 5.0, map_rect)
+
+        p.setBrush(Qt.NoBrush)
+        for path, color in ((up_tunnel, up_color), (down_tunnel, down_color),
+                            (up_egress, up_color), (down_egress, down_color)):
+            p.setPen(QPen(QColor(color.red(), color.green(), color.blue(), 78), 1.2))
             p.drawPath(path)
+        # 方向箭头：橙色上行由本地指向 ATL 并出网，蓝色下行由出口返回 ATL 再到本地
+        self._draw_arrow(p, up_tunnel, 0.46, up_color)
+        self._draw_arrow(p, down_tunnel, 0.46, down_color)
+        self._draw_arrow(p, up_egress, 0.56, up_color)
+        self._draw_arrow(p, down_egress, 0.56, down_color)
 
-        # 沿弧线流动的流量点：数量与速度随实时速率变化，不使用发光光晕
-        for path, color in arcs:
-            count = 2 + int(round(self._flow * 4))
-            dot_r = 2.0 + self._flow * 1.3
-            for k in range(count):
-                t = (self._phase * (1.0 + 0.25 * self._flow) + k / count) % 1.0
-                pt = path.pointAtPercent(t)
-                tail_pen = QPen(QColor(color.red(), color.green(), color.blue(), 90))
-                tail_pen.setWidthF(1.6)
-                p.setPen(tail_pen)
-                p.setBrush(Qt.NoBrush)
-                prev = pt
-                for step in range(1, 4):
-                    tt = (t - step * 0.016) % 1.0
-                    cur = path.pointAtPercent(tt)
-                    tail_pen.setColor(QColor(color.red(), color.green(), color.blue(),
-                                             max(12, 90 - step * 26)))
-                    p.setPen(tail_pen)
-                    p.drawLine(prev, cur)
-                    prev = cur
-                p.setPen(Qt.NoPen)
-                p.setBrush(QColor(color))
-                p.drawEllipse(pt, dot_r, dot_r)
+        # 按真实上行/下行速率与方向分别绘制流量粒子
+        self._draw_stream(p, up_tunnel, up_color, self._phase_up, self._up_factor, True)
+        self._draw_stream(p, up_egress, up_color, self._phase_up, self._up_factor, False)
+        self._draw_stream(p, down_tunnel, down_color, self._phase_down, self._down_factor, True)
+        self._draw_stream(p, down_egress, down_color, self._phase_down, self._down_factor, False)
 
-        # 节点标记与标签
-        for idx, ((name, _lon, _lat, color), pos) in enumerate(zip(self.NODES, pts)):
-            c = QColor(color)
-            ring = QPen(QColor(c.red(), c.green(), c.blue(), 50), 7)
-            p.setPen(ring)
+        # 节点与标签：本地、ATL 隧道接入、逻辑出口
+        local_label = T("本地", "LOCAL")
+        out_label = T("出口", "OUT")
+        nodes = ((local_pt, QColor("#525f7f"), local_label, 46, "above"),
+                 (atl_pt, QColor("#5e72e4"), "ATL", 34, "below"),
+                 (out_pt, QColor("#2dce89"), out_label, 34, "right"))
+        for pos, color, label, box_w, mode in nodes:
+            p.setPen(QPen(QColor(color.red(), color.green(), color.blue(), 55), 6))
             p.setBrush(Qt.NoBrush)
-            p.drawEllipse(pos, 7, 7)
+            p.drawEllipse(pos, 6.5, 6.5)
             p.setPen(QPen(QColor("#ffffff"), 1.5))
-            p.setBrush(c)
+            p.setBrush(color)
             p.drawEllipse(pos, 4.2, 4.2)
-            if idx == 1:                       # HK 标签放左下方，避免与 JP/SG 重叠
-                tag = QRectF(pos.x() - 44, pos.y() + 8, 34, 18)
+            if mode == "above":
+                tx, ty = pos.x() - box_w / 2.0, pos.y() - 27.0
+            elif mode == "below":
+                tx, ty = pos.x() - box_w / 2.0, pos.y() + 9.0
             else:
-                tag = QRectF(pos.x() + 9, pos.y() - 9, 34, 18)
+                tx, ty = pos.x() + 9.0, pos.y() - 9.0
+            tx = max(map_rect.left() + 2.0, min(map_rect.right() - box_w - 2.0, tx))
+            ty = max(map_rect.top() + 2.0, min(map_rect.bottom() - 18.0 - 2.0, ty))
+            tag = QRectF(tx, ty, box_w, 18)
             p.setPen(QPen(QColor("#e3e7f0"), 1))
             p.setBrush(QColor("#ffffff"))
             p.drawRoundedRect(tag, 4, 4)
             p.setPen(QColor("#32325d"))
             p.setFont(_font(8, True))
-            p.drawText(tag, Qt.AlignCenter, name)
+            p.drawText(tag, Qt.AlignCenter, label)
 
-        # 底部状态说明
+        # 底部说明：真实路径与实时速率，未连接/零流量时不显示虚假活动
         p.setFont(_font(8))
+        cc = self._local_cc
+        if cc:
+            left_text = T(f"本地 {cc} → ATL 接入 → 网络出口",
+                          f"Local {cc} → ATL ingress → egress")
+        else:
+            left_text = T("本地 → ATL 接入 → 网络出口", "Local → ATL ingress → egress")
         p.setPen(QColor("#7b879b"))
-        state = (T("流量点随实时速率变化", "Flow dots follow live traffic")
-                 if self._active else T("未连接 待机状态", "Disconnected idle"))
-        p.drawText(QRectF(20, h - 22, w - 40, 16), Qt.AlignLeft | Qt.AlignVCenter,
-                   T(f"节点 SG / HK / JP  缩放 {scale:.2f}x  {state}",
-                     f"Nodes SG / HK / JP  Zoom {scale:.2f}x  {state}"))
+        p.drawText(QRectF(20, h - 22, max(120, w - 200), 16), Qt.AlignLeft | Qt.AlignVCenter, left_text)
+        fm = p.fontMetrics()
+        if not self._active:
+            right_text = T("未连接 待机", "Disconnected idle")
+            p.setPen(QColor("#8a94a8"))
+            p.drawText(QRectF(w - 190, h - 22, 170, 16), Qt.AlignRight | Qt.AlignVCenter, right_text)
+        elif self._up_bps <= 0 and self._down_bps <= 0:
+            right_text = T("已连接 等待流量", "Connected idle")
+            p.setPen(QColor("#8a94a8"))
+            p.drawText(QRectF(w - 190, h - 22, 170, 16), Qt.AlignRight | Qt.AlignVCenter, right_text)
+        else:
+            up_text = f"↑ {human_bps(self._up_bps)}"
+            down_text = f"↓ {human_bps(self._down_bps)}"
+            wu, wd = fm.width(up_text), fm.width(down_text)
+            xr = w - 20 - wd
+            p.setPen(down_color)
+            p.drawText(QRectF(xr, h - 22, wd + 2, 16), Qt.AlignLeft | Qt.AlignVCenter, down_text)
+            p.setPen(up_color)
+            p.drawText(QRectF(xr - wu - 10, h - 22, wu + 2, 16), Qt.AlignLeft | Qt.AlignVCenter, up_text)
         p.setClipping(False)
         p.end()
 
@@ -1558,7 +1699,7 @@ class MainWindow(QWidget):
             result = detect_region()
         except Exception as e:                     # noqa: BLE001
             result = {"restricted": False, "votes": 0, "known": 0,
-                      "signals": {}, "error": str(e)}
+                      "signals": {}, "error": str(e), "client": {}}
         self._region = result
         self._region_done = True
 
@@ -1709,6 +1850,8 @@ class MainWindow(QWidget):
             self.traffic_chart.add_sample(self._flow_up, self._flow_down)
         if self._region_done and not self._region_applied:
             self._region_applied = True
+            if hasattr(self, "world_map"):
+                self.world_map.set_local_geo((self._region or {}).get("client") or {})
             self._refresh_access()
 
     def resizeEvent(self, event):
@@ -2086,6 +2229,9 @@ class MainWindow(QWidget):
         self.home_body = QBoxLayout(QBoxLayout.LeftToRight)
         self.home_body.setSpacing(12)
         self.world_map = WorldMapWidget()
+        client_geo = (self._region or {}).get("client") or {}
+        if client_geo:
+            self.world_map.set_local_geo(client_geo)
         self.home_body.addWidget(self.world_map, 1)
         self.traffic_chart = TrafficChart()
         self.home_body.addWidget(self.traffic_chart)
