@@ -43,18 +43,23 @@ except ImportError:                                    # pragma: no cover
 DEFAULTS = {
     "enabled": False,
     "listen_addr": "127.0.0.1",
+    "control_bind": "",            # 主节点控制口绑定地址（留空 = listen_addr）
+    "master_host": "",             # 从节点回连主节点的地址（留空 = listen_addr）
+    "control_token": "",           # 从节点注册令牌（非空时强制校验）
+    "guard_sock": "",              # 全站引流决策 Unix socket（留空关闭）
     "entry_port": 18300,
     "control_port": 18301,
     "target": "127.0.0.1:18310",
-    "threshold_cps": 30,
+    "threshold_cps": 30,           # 单来源每秒新建连接阈值
+    "global_threshold_cps": 300,   # 全部站点合计每秒新建连接阈值
     "window_s": 5,
     "max_diversion": 80,
     "state_file": "/run/antipole-scrub.json",
     "replicas": [
-        {"name": "S1", "host": "127.0.0.1", "share": 25, "dead_ports": [19101, 19102]},
-        {"name": "S2", "host": "127.0.0.1", "share": 25, "dead_ports": [19103, 19104]},
-        {"name": "S3", "host": "127.0.0.1", "share": 25, "dead_ports": [19105, 19106]},
-        {"name": "S4", "host": "127.0.0.1", "share": 25, "dead_ports": [19107, 19108]},
+        {"name": "S1", "host": "127.0.0.1", "bind_host": "", "share": 25, "dead_ports": [19101, 19102]},
+        {"name": "S2", "host": "127.0.0.1", "bind_host": "", "share": 25, "dead_ports": [19103, 19104]},
+        {"name": "S3", "host": "127.0.0.1", "bind_host": "", "share": 25, "dead_ports": [19105, 19106]},
+        {"name": "S4", "host": "127.0.0.1", "bind_host": "", "share": 25, "dead_ports": [19107, 19108]},
     ],
 }
 
@@ -85,6 +90,7 @@ def load_scrub(path: str) -> dict:
         clean.append({
             "name": str(item.get("name") or f"S{idx + 1}"),
             "host": str(item.get("host") or "127.0.0.1"),
+            "bind_host": str(item.get("bind_host") or ""),
             "share": max(0, int(item.get("share") or 1)),
             "dead_ports": ports,
         })
@@ -95,6 +101,7 @@ def load_scrub(path: str) -> dict:
         item["share"] = round(item["share"] / total * 100, 2) if total else 0
     cfg["replicas"] = clean
     cfg["threshold_cps"] = max(1, int(cfg.get("threshold_cps") or 30))
+    cfg["global_threshold_cps"] = max(1, int(cfg.get("global_threshold_cps") or 300))
     cfg["window_s"] = max(1, int(cfg.get("window_s") or 5))
     cfg["max_diversion"] = max(0, min(100, int(cfg.get("max_diversion") or 80)))
     return cfg
@@ -154,13 +161,15 @@ async def close_writer(writer):
 # ---------------- 从节点（S1..S4 / HeZong 清洗进程） ----------------
 
 async def replica_main(cfg: dict, name: str):
-    master_host, master_port = parse_addr(
-        addr_str(cfg["listen_addr"], cfg["control_port"]))
+    master_host = str(cfg.get("master_host") or cfg["listen_addr"]).strip()
+    _, master_port = parse_addr(addr_str(master_host, int(cfg["control_port"])))
     info = next((r for r in cfg["replicas"] if r["name"].lower() == name.lower()), None)
     if info is None:
         sys.exit(f"未知从节点 {name}（可选：{', '.join(r['name'] for r in cfg['replicas'])}）")
     host = info["host"]
+    bind_host = info.get("bind_host") or host
     dead_ports = info["dead_ports"]
+    token = str(cfg.get("control_token") or "")
     stats = {"conns": 0, "bytes": 0, "share": info["share"]}
     stop = asyncio.Event()
 
@@ -181,13 +190,13 @@ async def replica_main(cfg: dict, name: str):
     servers = []
     for port in dead_ports:
         try:
-            srv = await asyncio.start_server(sink, host, port, limit=65536)
+            srv = await asyncio.start_server(sink, bind_host, port, limit=65536)
             servers.append(srv)
         except OSError as e:
-            log(info["name"], f"死端口 {addr_str(host, port)} 监听失败：{e}")
+            log(info["name"], f"死端口 {addr_str(bind_host, port)} 监听失败：{e}")
     if not servers:
         sys.exit(f"{info['name']} 所有死端口监听均失败")
-    log(info["name"], f"HeZong 清洗进程启动，死端口 {', '.join(addr_str(host, p) for p in dead_ports)}"
+    log(info["name"], f"HeZong 清洗进程启动，死端口 {', '.join(addr_str(bind_host, p) for p in dead_ports)}"
                        f"，份额 {info['share']:.2f}%")
 
     async def heartbeat():
@@ -198,7 +207,8 @@ async def replica_main(cfg: dict, name: str):
                 reader, writer = await asyncio.wait_for(
                     asyncio.open_connection(master_host, master_port), 5)
                 hello = {"type": "hello", "name": info["name"], "host": host,
-                         "dead_ports": dead_ports, "share": info["share"]}
+                         "dead_ports": dead_ports, "share": info["share"],
+                         "token": token}
                 writer.write((json.dumps(hello) + "\n").encode())
                 await writer.drain()
                 log(info["name"], f"已注册到主节点 {addr_str(master_host, master_port)}")
@@ -244,13 +254,17 @@ async def replica_main(cfg: dict, name: str):
 
 async def master_main(cfg: dict, config_path: str):
     listen_addr = cfg["listen_addr"]
+    control_bind = str(cfg.get("control_bind") or listen_addr).strip() or listen_addr
+    control_token = str(cfg.get("control_token") or "")
+    guard_sock = str(cfg.get("guard_sock") or "").strip()
+    global_threshold = float(cfg["global_threshold_cps"])
     stop = asyncio.Event()
     replicas = {}
     for item in cfg["replicas"]:
         replicas[item["name"]] = {
             "name": item["name"], "host": item["host"], "pending_share": item["share"],
             "dead_ports": list(item["dead_ports"]), "last_seen": 0.0,
-            "conns": 0, "bytes": 0, "share": item["share"], "proc": None, "rr": 0,
+            "conns": 0, "bytes": 0, "share": item["share"], "proc": None, "rr": 0, "cw": 0.0,
         }
     target_host, target_port = parse_addr(cfg["target"], "127.0.0.1", 18310)
     entry_port = int(cfg["entry_port"])
@@ -262,39 +276,38 @@ async def master_main(cfg: dict, config_path: str):
     counters = {"normal_conns": 0, "diverted_conns": 0, "normal_bytes": 0,
                 "diverted_bytes": 0, "attack_windows": 0, "started": time.time()}
     recent = []               # 最近 window_s 内入口新建连接的时间戳
-    rr_weights = []           # 按份额展开的加权轮询槽位
+    peer_recent = {}          # 来源 IP -> 最近 window_s 内新建连接时间戳
 
-    def rebuild_weights():
-        rr_weights.clear()
-        for name, item in replicas.items():
-            slots = max(1, int(round(item["share"]))) if item["share"] > 0 else 0
-            rr_weights.extend([name] * slots)
-        if not rr_weights and replicas:
-            rr_weights.extend(list(replicas))
-
-    def pick_replica():
-        """按清洗份额加权轮询挑选从节点，并轮换其死端口。"""
+    def pick_replica(require_fresh: bool = False):
+        """按清洗份额平滑加权轮询挑选从节点，并轮换其死端口。"""
         if not replicas:
             return None
         now = time.time()
-        for _ in range(len(replicas) * 2):
-            if not rr_weights:
-                rebuild_weights()
-            name = rr_weights.pop(0)
-            item = replicas.get(name)
-            if not item:
-                continue
+        any_fresh = any(r["last_seen"] and now - r["last_seen"] < 15
+                        for r in replicas.values())
+        eligible = []
+        for item in replicas.values():
             if item["share"] <= 0:
                 continue
-            fresh = (now - item["last_seen"] < 15) if item["last_seen"] else True
-            if not fresh and any(time.time() - r["last_seen"] < 15 for r in replicas.values()):
+            fresh = bool(item["last_seen"]) and (now - item["last_seen"] < 15)
+            if require_fresh:
+                if not fresh:
+                    continue
+            elif not fresh and any_fresh:
                 continue
-            port = item["dead_ports"][item["rr"] % len(item["dead_ports"])]
-            item["rr"] += 1
-            return item, port
-        rebuild_weights()
-        item = next(iter(replicas.values()))
-        return item, item["dead_ports"][0]
+            eligible.append(item)
+        if not eligible:
+            if require_fresh:
+                return None
+            eligible = [r for r in replicas.values() if r["share"] > 0] or list(replicas.values())
+        total = sum(r["share"] for r in eligible) or len(eligible)
+        for item in eligible:
+            item["cw"] = item.get("cw", 0.0) + item["share"]
+        chosen = max(eligible, key=lambda r: r.get("cw", 0.0))
+        chosen["cw"] -= total
+        port = chosen["dead_ports"][chosen["rr"] % len(chosen["dead_ports"])]
+        chosen["rr"] += 1
+        return chosen, port
 
     async def relay(reader, writer, upstream_reader, upstream_writer, bucket: dict):
         try:
@@ -313,7 +326,7 @@ async def master_main(cfg: dict, config_path: str):
             recent.pop(0)
         cps = len(recent) / window_s
         attacking = cps >= threshold
-        diversion_allowed = random.random() < max_diversion or max_diversion >= 1.0
+        diversion_allowed = max_diversion >= 1.0 or random.random() < max_diversion
         target = None
         bucket = {"up": 0, "down": 0}
         if attacking and diversion_allowed:
@@ -354,6 +367,9 @@ async def master_main(cfg: dict, config_path: str):
                 if item is None:
                     continue
                 if msg.get("type") == "hello":
+                    if control_token and str(msg.get("token") or "") != control_token:
+                        log("master", f"拒绝从节点 {name} 注册：控制令牌不匹配")
+                        break
                     item["last_seen"] = time.time()
                     log("master", f"从节点 {name} 接入（share {item['share']:.2f}%）")
                 elif msg.get("type") == "stats":
@@ -363,11 +379,73 @@ async def master_main(cfg: dict, config_path: str):
         finally:
             await close_writer(writer)
 
-    # 启动从节点子进程（S1..S4，一机一进程）
+    def prune_recent(items, now):
+        while items and now - items[0] > window_s:
+            items.pop(0)
+
+    async def handle_guard(reader, writer):
+        """全站映射连接的清洗决策口：按来源 IP 与全局新建速率判定是否引流。"""
+        try:
+            while not stop.is_set():
+                line = await reader.readline()
+                if not line:
+                    break
+                try:
+                    msg = json.loads(line.decode(errors="replace") or "{}")
+                except ValueError:
+                    continue
+                op = str(msg.get("op") or "")
+                if op == "ping":
+                    writer.write(b'{"ok":true}\n')
+                    await writer.drain()
+                    continue
+                if op != "pick":
+                    continue
+                now = time.monotonic()
+                peer = str(msg.get("peer") or "").split("%", 1)[0][:64]
+                recent.append(now)
+                prune_recent(recent, now)
+                peer_items = peer_recent.get(peer)
+                if peer_items is None:
+                    peer_items = []
+                    peer_recent[peer] = peer_items
+                peer_items.append(now)
+                prune_recent(peer_items, now)
+                global_cps = len(recent) / window_s
+                peer_cps = len(peer_items) / window_s if peer else 0.0
+                attacking = (peer_cps >= threshold) or (global_cps >= global_threshold)
+                picked = None
+                if attacking and (max_diversion >= 1.0 or random.random() < max_diversion):
+                    got = pick_replica(require_fresh=True)
+                    if got:
+                        picked = got
+                if picked:
+                    item, port = picked
+                    counters["diverted_conns"] += 1
+                    resp = {"action": "divert", "replica": item["name"],
+                            "addr": addr_str(item["host"], port)}
+                else:
+                    counters["normal_conns"] += 1
+                    resp = {"action": "normal"}
+                writer.write((json.dumps(resp) + "\n").encode())
+                await writer.drain()
+                if len(peer_recent) > 4096:
+                    for key in list(peer_recent):
+                        if not peer_recent[key] or now - peer_recent[key][-1] > window_s:
+                            peer_recent.pop(key, None)
+        except (ConnectionError, OSError, asyncio.CancelledError):
+            pass
+        finally:
+            await close_writer(writer)
+
+    # 启动本地回环从节点子进程；远程从节点由各自机器上的进程注册
+    local_hosts = {"", "127.0.0.1", "localhost", "::1", "0.0.0.0", "::"}
     async def spawn_replicas():
         script = str(Path(__file__).resolve())
         while not stop.is_set():
             for name, item in replicas.items():
+                if item["host"] not in local_hosts:
+                    continue
                 proc = item.get("proc")
                 if proc is None or proc.returncode is not None:
                     if proc is not None:
@@ -424,16 +502,29 @@ async def master_main(cfg: dict, config_path: str):
                 except OSError:
                     pass
 
-    rebuild_weights()
     servers = []
+    guard_server = None
+    if guard_sock:
+        if not hasattr(asyncio, "start_unix_server"):
+            log("master", "当前平台不支持 Unix socket，全站清洗决策口已跳过")
+        else:
+            try:
+                Path(guard_sock).unlink(missing_ok=True)
+                guard_server = await asyncio.start_unix_server(handle_guard, path=guard_sock)
+                try:
+                    os.chmod(guard_sock, 0o600)
+                except OSError:
+                    pass
+            except (OSError, AttributeError) as e:
+                log("master", f"全站清洗决策口 {guard_sock} 监听失败：{e}")
     try:
         servers.append(await asyncio.start_server(handle_entry, listen_addr, entry_port, limit=65536))
-        servers.append(await asyncio.start_server(handle_control, listen_addr, control_port, limit=65536))
+        servers.append(await asyncio.start_server(handle_control, control_bind, control_port, limit=65536))
     except OSError as e:
         sys.exit(f"主节点监听失败：{e}")
     log("master", f"aBGP 主节点启动：入口 {addr_str(listen_addr, entry_port)} → "
-                  f"目标 {addr_str(target_host, target_port)}，控制口 {control_port}，"
-                  f"从节点 {', '.join(replicas)}")
+                  f"目标 {addr_str(target_host, target_port)}，控制口 {addr_str(control_bind, control_port)}，"
+                  f"全站决策口 {guard_sock or '关闭'}，从节点 {', '.join(replicas)}")
     spawn_task = asyncio.create_task(spawn_replicas())
     report_task = asyncio.create_task(reporter())
     for sig in (signal.SIGINT, signal.SIGTERM):
@@ -446,6 +537,12 @@ async def master_main(cfg: dict, config_path: str):
     report_task.cancel()
     for srv in servers:
         srv.close()
+    if guard_server is not None:
+        guard_server.close()
+        try:
+            Path(guard_sock).unlink(missing_ok=True)
+        except OSError:
+            pass
     for item in replicas.values():
         proc = item.get("proc")
         if proc is not None and proc.returncode is None:
@@ -479,9 +576,12 @@ def check_config(cfg: dict) -> int:
         print(f"  {r['name']}: host={r['host']} share={r['share']}% "
               f"dead_ports={','.join(str(p) for p in r['dead_ports'])}")
     print(f"  主节点入口 {cfg['listen_addr']}:{cfg['entry_port']} → "
-          f"target {cfg['target']}，控制口 {cfg['control_port']}，"
-          f"阈值 {cfg['threshold_cps']} conn/s，窗口 {cfg['window_s']}s，"
-          f"最大引流比例 {cfg['max_diversion']}%")
+          f"target {cfg['target']}，控制口 {cfg.get('control_bind') or cfg['listen_addr']}:{cfg['control_port']}，"
+          f"全站决策口 {cfg.get('guard_sock') or '关闭'}，"
+          f"单源阈值 {cfg['threshold_cps']} conn/s，全站阈值 {cfg.get('global_threshold_cps')} conn/s，"
+          f"窗口 {cfg['window_s']}s，最大引流比例 {cfg['max_diversion']}%")
+    if cfg.get("control_token"):
+        print("  从节点控制令牌：已配置")
     return 0 if ok else 1
 
 

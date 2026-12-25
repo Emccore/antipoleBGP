@@ -77,6 +77,7 @@ type eventConn struct {
 	UID  uint64 `json:"uid"`
 	Port int    `json:"port"`
 	ID   uint64 `json:"id"`
+	Peer string `json:"peer"`
 }
 
 // eventDone：一条管道结束，附带双向字节数。
@@ -112,6 +113,7 @@ type command struct {
 	ID    *uint64 `json:"id"`
 	Nonce string  `json:"nonce"`
 	Why   string  `json:"why"`
+	Addr  string  `json:"addr"`
 }
 
 // ---------------------------------------------------------------- 限速
@@ -461,6 +463,7 @@ type publicConn struct {
 	id    uint64
 	uid   uint64
 	port  int
+	peer  string
 	conn  *peekedConn
 	relay *Relay
 
@@ -472,6 +475,7 @@ type publicConn struct {
 
 	acceptCh     chan struct{} // accept 到达后关闭
 	rejectCh     chan string   // reject 原因
+	divertCh     chan string   // 清洗引流目标 host:port
 	clientReady  chan struct{} // 客户端回连成功且已挂载后关闭
 	disconnectCh chan struct{} // 公网连接在对接完成前断开
 
@@ -555,6 +559,9 @@ type Relay struct {
 	byNonce map[string]*publicConn
 	byID    map[uint64]*publicConn
 
+	// 清洗引流并发上限：避免大量异常连接同时占用内存/套接字
+	divertSem chan struct{}
+
 	idCounter uint64
 
 	// 埋点：statUp 为公网->客户端方向，statDown 为客户端->公网方向；
@@ -571,6 +578,7 @@ func newRelay() *Relay {
 		pipesByUID: make(map[uint64]map[*pipe]struct{}),
 		byNonce:    make(map[string]*publicConn),
 		byID:       make(map[uint64]*publicConn),
+		divertSem:  make(chan struct{}, 2048),
 	}
 }
 
@@ -712,6 +720,26 @@ func (relay *Relay) cmdReject(id uint64, why string) {
 	pub.rejectCh <- why
 }
 
+// cmdDivert 把公网连接引流到从节点死端口（清洗丢弃），不进入用户隧道。
+func (relay *Relay) cmdDivert(id uint64, addr string) {
+	relay.regMu.Lock()
+	pub, ok := relay.byID[id]
+	relay.regMu.Unlock()
+	if !ok || strings.TrimSpace(addr) == "" {
+		return
+	}
+
+	pub.mu.Lock()
+	if pub.accepted || pub.finished {
+		pub.mu.Unlock()
+		return
+	}
+	pub.finished = true
+	pub.mu.Unlock()
+
+	pub.divertCh <- addr
+}
+
 // ---------------------------------------------------------------- 公网侧监听
 
 func (relay *Relay) acceptPublicLoop(entry *listenerEntry) {
@@ -722,14 +750,24 @@ func (relay *Relay) acceptPublicLoop(entry *listenerEntry) {
 		}
 		tuneTCP(conn)
 		id := atomic.AddUint64(&relay.idCounter, 1)
+		peer := ""
+		if addr := conn.RemoteAddr(); addr != nil {
+			if host, _, err := net.SplitHostPort(addr.String()); err == nil {
+				peer = host
+			} else {
+				peer = addr.String()
+			}
+		}
 		pub := &publicConn{
 			id:           id,
 			uid:          entry.uid,
 			port:         entry.port,
+			peer:         peer,
 			conn:         &peekedConn{Conn: conn},
 			relay:        relay,
 			acceptCh:     make(chan struct{}),
 			rejectCh:     make(chan string, 1),
+			divertCh:     make(chan string, 1),
 			clientReady:  make(chan struct{}),
 			disconnectCh: make(chan struct{}),
 			monitorDone:  make(chan struct{}),
@@ -747,7 +785,7 @@ func (relay *Relay) acceptPublicLoop(entry *listenerEntry) {
 func (relay *Relay) servePublic(pub *publicConn) {
 	defer relay.removeByID(pub.id)
 
-	relay.sendEvent(eventConn{Ev: "conn", UID: pub.uid, Port: pub.port, ID: pub.id})
+	relay.sendEvent(eventConn{Ev: "conn", UID: pub.uid, Port: pub.port, ID: pub.id, Peer: pub.peer})
 	pub.startMonitor()
 
 	timer := time.NewTimer(acceptTimeout)
@@ -782,6 +820,16 @@ func (relay *Relay) servePublic(pub *publicConn) {
 			relay.sendEvent(eventErr{Ev: "err", ID: pub.id, Why: "等待客户端回连超时"})
 		}
 
+	case addr := <-pub.divertCh:
+		pub.stopMonitor()
+		select {
+		case relay.divertSem <- struct{}{}:
+			relay.runDivert(pub, addr)
+			<-relay.divertSem
+		default:
+			pub.conn.Close()
+		}
+
 	case why := <-pub.rejectCh:
 		pub.stopMonitor()
 		pub.conn.Close()
@@ -799,6 +847,31 @@ func (relay *Relay) servePublic(pub *publicConn) {
 		pub.stopMonitor()
 		pub.conn.Close()
 		relay.sendEvent(eventErr{Ev: "err", ID: pub.id, Why: "等待 accept 超时"})
+	}
+}
+
+// runDivert 将公网连接的数据引流到从节点死端口后丢弃，只做最小搬运，
+// 不进入用户隧道，也不向公网回包；60s 无数据或对端关闭即结束。
+func (relay *Relay) runDivert(pub *publicConn, addr string) {
+	defer pub.conn.Close()
+	conn, err := net.DialTimeout("tcp", addr, 1500*time.Millisecond)
+	if err != nil {
+		return
+	}
+	defer conn.Close()
+	tuneTCP(conn)
+	buf := make([]byte, 8<<10)
+	for {
+		_ = pub.conn.SetReadDeadline(time.Now().Add(60 * time.Second))
+		n, rerr := pub.conn.Read(buf)
+		if n > 0 {
+			if _, werr := conn.Write(buf[:n]); werr != nil {
+				return
+			}
+		}
+		if rerr != nil {
+			return
+		}
 	}
 }
 
@@ -1092,6 +1165,10 @@ func (client *controlClient) handleLine(line []byte) {
 	case "reject":
 		if cmd.ID != nil {
 			client.relay.cmdReject(*cmd.ID, cmd.Why)
+		}
+	case "divert":
+		if cmd.ID != nil {
+			client.relay.cmdDivert(*cmd.ID, cmd.Addr)
 		}
 	default:
 		log.Printf("未知控制面命令，已忽略: %q", cmd.Cmd)

@@ -130,18 +130,23 @@ DEFAULTS = {
     "scrub": {
         "enabled": False,
         "listen_addr": "127.0.0.1",
+        "control_bind": "",            # 控制口绑定地址（留空 = listen_addr；远程从节点填 "::"）
+        "master_host": "",             # 从节点回连地址（留空 = listen_addr）
+        "control_token": "",           # 从节点注册令牌
+        "guard_sock": "",              # 全站引流决策 Unix socket（启用全站保护时配置）
         "entry_port": 18300,           # aBGP 主节点清洗入口
         "control_port": 18301,         # 从节点回连主节点的控制口
         "target": "127.0.0.1:18310",   # 清洗后正常流量转发目标
-        "threshold_cps": 30,           # 入口每秒新建连接超过该值判定为攻击
+        "threshold_cps": 30,           # 单来源每秒新建连接超过该值判定为攻击
+        "global_threshold_cps": 300,   # 全部映射站点合计每秒新建连接阈值
         "window_s": 5,                 # 攻击判定滑动窗口（秒）
         "max_diversion": 80,           # 攻击期引流到死端口的最大比例（%）
         "state_file": "/run/antipole-scrub.json",
         "replicas": [
-            {"name": "S1", "host": "127.0.0.1", "share": 25, "dead_ports": [19101, 19102]},
-            {"name": "S2", "host": "127.0.0.1", "share": 25, "dead_ports": [19103, 19104]},
-            {"name": "S3", "host": "127.0.0.1", "share": 25, "dead_ports": [19105, 19106]},
-            {"name": "S4", "host": "127.0.0.1", "share": 25, "dead_ports": [19107, 19108]},
+            {"name": "S1", "host": "127.0.0.1", "bind_host": "", "share": 25, "dead_ports": [19101, 19102]},
+            {"name": "S2", "host": "127.0.0.1", "bind_host": "", "share": 25, "dead_ports": [19103, 19104]},
+            {"name": "S3", "host": "127.0.0.1", "bind_host": "", "share": 25, "dead_ports": [19105, 19106]},
+            {"name": "S4", "host": "127.0.0.1", "bind_host": "", "share": 25, "dead_ports": [19107, 19108]},
         ],
     },
     # 地址与账户绑定：分配的 /128 永久不变，默认不做轮换。

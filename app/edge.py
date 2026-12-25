@@ -219,11 +219,51 @@ class AbuseGuard:
 
 
 GUARD = None
+SCRUB = None
+
+
+class ScrubGuard:
+    """全站端口映射的清洗决策客户端：向主节点 UDS 询问该连接是否引流。"""
+
+    def __init__(self, cfg: dict):
+        sc = cfg.get("scrub") or {}
+        self.sock = str(sc.get("guard_sock") or "").strip()
+
+    async def pick(self, peer: str, uid: int, port: int) -> str:
+        if not self.sock:
+            return ""
+        writer = None
+        try:
+            reader, writer = await asyncio.wait_for(
+                asyncio.open_unix_connection(self.sock), timeout=0.25)
+            req = json.dumps({"op": "pick", "peer": peer or str(peer),
+                              "uid": int(uid), "port": int(port)}) + "\n"
+            writer.write(req.encode())
+            await writer.drain()
+            line = await asyncio.wait_for(reader.readline(), timeout=0.35)
+            if not line:
+                return ""
+            resp = json.loads(line.decode(errors="replace") or "{}")
+            if resp.get("action") == "divert" and resp.get("addr"):
+                return str(resp["addr"])
+        except Exception:
+            return ""
+        finally:
+            if writer is not None:
+                try:
+                    writer.close()
+                except Exception:
+                    pass
+        return ""
 
 
 def setup_guard(cfg: dict):
-    global GUARD
+    global GUARD, SCRUB
     GUARD = AbuseGuard(cfg)
+    sc = cfg.get("scrub") or {}
+    SCRUB = (ScrubGuard(cfg)
+             if sc.get("enabled") and str(sc.get("guard_sock") or "").strip()
+             else None)
 
 
 # ============================================================
@@ -970,10 +1010,16 @@ class RelayLink:
         uid = int(msg.get("uid", 0))
         port = int(msg.get("port", 0))
         cid = msg.get("id")
+        peer = str(msg.get("peer") or "")
         session = _session_of(uid)
         if session is None or session.closed:
             await self._reply({"cmd": "reject", "id": cid, "why": "会话不在线"})
             return
+        if SCRUB is not None:
+            target = await SCRUB.pick(peer, uid, port)
+            if target:
+                await self._reply({"cmd": "divert", "id": cid, "addr": target})
+                return
         if GUARD is not None and not GUARD.note_conn(uid):
             core.log_abuse("conn_rate", session.name, f"端口 {port} 连接过频")
             _spawn_bg(session._trip_if_abusive("新建连接速率超限"))
@@ -1500,7 +1546,8 @@ class PublicProtocol(asyncio.Protocol):
     """一个公网连接的协议实现：数据到达即封装成 D 帧，无队列、无任务。"""
 
     __slots__ = ("session", "remote_port", "local_port", "local_ip", "cid",
-                 "transport", "last_active", "closed", "pace_timer")
+                 "transport", "last_active", "closed", "pace_timer", "peer",
+                 "scrub_target", "scrub_queue", "scrub_task")
 
     def __init__(self, session, remote_port):
         self.session = session
@@ -1512,6 +1559,10 @@ class PublicProtocol(asyncio.Protocol):
         self.last_active = time.monotonic()
         self.closed = False
         self.pace_timer = None
+        self.peer = ""
+        self.scrub_target = ""
+        self.scrub_queue = None
+        self.scrub_task = None
 
     def connection_made(self, transport):
         self.transport = transport
@@ -1520,13 +1571,79 @@ class PublicProtocol(asyncio.Protocol):
             transport.set_write_buffer_limits(high=_DOWN_CHUNK)
         except Exception:
             pass
-        if not self.session.adopt(self):
+        try:
+            self.peer = (transport.get_extra_info("peername") or ("",))[0] or ""
+        except Exception:
+            self.peer = ""
+        if SCRUB is not None:
+            try:
+                transport.pause_reading()
+            except Exception:
+                pass
+            _spawn_bg(self._admit_with_scrub())
+        elif not self.session.adopt(self):
             self.close()
 
+    async def _admit_with_scrub(self):
+        target = ""
+        if not self.closed and SCRUB is not None:
+            try:
+                target = await SCRUB.pick(self.peer, self.session.uid, self.remote_port)
+            except Exception:
+                target = ""
+        if self.closed:
+            return
+        if target:
+            self.scrub_target = target
+            self.scrub_queue = asyncio.Queue(maxsize=64)
+            self.scrub_task = asyncio.create_task(self._scrub_worker(target))
+            self.resume()
+            return
+        if not self.session.adopt(self):
+            self.close()
+            return
+        self.resume()
+
+    async def _scrub_worker(self, target: str):
+        writer = None
+        try:
+            host, _, port_text = target.rpartition(":")
+            if host.startswith("[") and host.endswith("]"):
+                host = host[1:-1]
+            _, writer = await asyncio.wait_for(
+                asyncio.open_connection(host, int(port_text)), timeout=1.5)
+            while not self.closed:
+                try:
+                    data = await asyncio.wait_for(self.scrub_queue.get(), timeout=60)
+                except asyncio.TimeoutError:
+                    break
+                if data is None:
+                    break
+                writer.write(data)
+                await writer.drain()
+        except Exception:
+            pass
+        finally:
+            if writer is not None:
+                try:
+                    writer.close()
+                except Exception:
+                    pass
+            if not self.closed:
+                self.close()
+
     def data_received(self, data):
-        if not self.closed:
-            self.session.deliver_down(self, data)
-            _pace(self, len(data))
+        if self.closed:
+            return
+        if self.scrub_target:
+            if self.scrub_queue is not None:
+                try:
+                    self.scrub_queue.put_nowait(data)
+                except asyncio.QueueFull:
+                    self.close()
+            return
+        self.session.deliver_down(self, data)
+        _pace(self, len(data))
 
     def pause_writing(self):
         self.session.pause_sources()
@@ -1538,6 +1655,9 @@ class PublicProtocol(asyncio.Protocol):
         if self.pace_timer is not None:
             self.pace_timer.cancel()
             self.pace_timer = None
+        if self.scrub_task is not None:
+            self.scrub_task.cancel()
+            self.scrub_task = None
         if self.cid:
             self.session.drop_conn(self.cid)
         self.closed = True
