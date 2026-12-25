@@ -384,4 +384,70 @@ assert not core.verify_password("abc", "")
 core.delete_user(uid4)
 print("  PBKDF2 加盐存储与旧哈希登录升级 OK")
 
+print("== 16. 直连数据面缓冲换档完整性 ==")
+import importlib.util
+import socket
+import types
+
+_tspec = importlib.util.spec_from_file_location("antipole_tunnel_smoke", BASE / "tools" / "antipole-tunnel.py")
+_tun_mod = importlib.util.module_from_spec(_tspec)
+_tspec.loader.exec_module(_tun_mod)
+_rc = object.__new__(_tun_mod.TunnelClient)
+_rc._stopping = False
+_rc.stats = types.SimpleNamespace(up=0, down=0)
+_rc._pipes = 0
+_rc._pipe_errs = 0
+
+
+async def _pump_raw_integrity():
+    loop = asyncio.get_running_loop()
+    relay_a, relay_b = socket.socketpair()
+    local_a, local_b = socket.socketpair()
+    for sock in (relay_a, relay_b, local_a, local_b):
+        sock.setblocking(False)
+    task = asyncio.create_task(_rc._pump_raw(relay_a, local_a))
+    payload = os.urandom(900_000)
+    # 覆盖 64KB 起步 → 连续读满扩容到 128KB/256KB → 小块回落收缩的全过程
+    sizes = [65536] * 6 + [32768] + [1000] * 12 + [65536] * 5 + [4096] * 8
+
+    async def feed(peer, data):
+        off = i = 0
+        while off < len(data):
+            n = sizes[i % len(sizes)]
+            await loop.sock_sendall(peer, data[off:off + n])
+            off += n
+            i += 1
+            await asyncio.sleep(0)
+        peer.shutdown(socket.SHUT_WR)
+
+    async def drain(peer, n):
+        out = bytearray()
+        while len(out) < n:
+            chunk = await loop.sock_recv(peer, 131072)
+            if not chunk:
+                break
+            out += chunk
+        return bytes(out)
+
+    try:
+        down, up, _feeds = await asyncio.wait_for(asyncio.gather(
+            drain(local_b, len(payload)), drain(relay_b, len(payload)),
+            asyncio.gather(feed(relay_b, payload), feed(local_b, payload))), timeout=15)
+        assert down == payload, "直连下行缓冲换档后数据不一致"
+        assert up == payload, "直连上行缓冲换档后数据不一致"
+        await asyncio.wait_for(task, timeout=5)
+    finally:
+        _rc._stopping = True
+        for sock in (relay_a, relay_b, local_a, local_b):
+            try:
+                sock.close()
+            except OSError:
+                pass
+        if not task.done():
+            task.cancel()
+
+
+asyncio.run(_pump_raw_integrity())
+print("  64KB→256KB 扩容与小块回落全程字节一致 OK")
+
 print("\n== 全部通过 ==")

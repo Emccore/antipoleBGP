@@ -543,6 +543,10 @@ class TunnelClient:
                     n = await loop.sock_recv_into(src, buf)
                     if not n:
                         break
+                    # 必须先把本次读到的数据完整发出，再调整缓冲大小：
+                    # 先换缓冲会把刚收到的数据换成新缓冲区的零字节，造成大文件静默损坏
+                    setattr(self.stats, counter, getattr(self.stats, counter) + n)
+                    await loop.sock_sendall(dst, memoryview(buf)[:n])
                     if n == len(buf):
                         full += 1
                         # 连续读满说明下游有积压：缓冲翻倍（上限 256KB），
@@ -555,8 +559,6 @@ class TunnelClient:
                         # 块明显变小即流量回落，缓冲归还到起步档
                         if len(buf) > PIPE_CHUNK and n < PIPE_CHUNK:
                             buf = bytearray(PIPE_CHUNK)
-                    setattr(self.stats, counter, getattr(self.stats, counter) + n)
-                    await loop.sock_sendall(dst, memoryview(buf)[:n])
             except (OSError, ConnectionError) as e:
                 self._log_pipe_err(tag, e)
             finally:
