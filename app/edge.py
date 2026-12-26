@@ -899,6 +899,7 @@ class RelayLink:
         self.ready = False
         self._seq = 0
         self._waiters = {}       # id -> Future（命令回执）
+        self._accepted = {}      # conn id -> uid（已 accept、尚未 done，出错时回收并发计数）
         self._task = None
         self._keeper = None
 
@@ -1060,6 +1061,10 @@ class RelayLink:
                 if not fut.done():
                     fut.cancel()
             self._waiters.clear()
+            for uid in self._accepted.values():
+                if GUARD is not None:
+                    GUARD.drop_conn(uid)
+            self._accepted.clear()
             try:
                 writer.close()
             except Exception:
@@ -1076,10 +1081,16 @@ class RelayLink:
                 continue
             event = msg.get("ev")
             if event == "conn":
-                await self._on_conn(msg)
+                try:
+                    await self._on_conn(msg)
+                except Exception as e:
+                    print(f"[edge] 处理连接事件异常：{e!r}")
             elif event == "done":
                 self._on_done(msg)
             elif event == "err":
+                uid = self._accepted.pop(msg.get("id"), None)
+                if uid is not None and GUARD is not None:
+                    GUARD.drop_conn(uid)
                 print(f"[relay] {msg.get('why')}")
             else:
                 fut = self._waiters.pop(msg.get("id"), None)
@@ -1143,10 +1154,12 @@ class RelayLink:
         local_ip = session.remotes.get(port, "127.0.0.1")
         # 先让中继登记 nonce，再通知客户端回连，避免低延迟客户端抢跑触发回连超时
         await self._reply({"cmd": "accept", "id": cid, "nonce": nonce})
+        self._accepted[cid] = uid
         session.send_line(f"R {nonce} {port} {local_ip}")
 
     def _on_done(self, msg: dict):
         """一条管道结束：按字节数记账并释放并发计数。"""
+        self._accepted.pop(msg.get("id"), None)
         uid = int(msg.get("uid", 0))
         n = int(msg.get("up", 0)) + int(msg.get("down", 0))
         if GUARD is not None:
@@ -1264,6 +1277,12 @@ class TunnelSession:
         if rate:
             self.gate = Gate(rate, asyncio.get_running_loop(), self.resume_sources)
         self.resume_sources()
+
+    async def _trip_if_abusive(self, reason: str):
+        """新建连接速率/并发超限时触发熔断；已在保护期则跳过。"""
+        if GUARD is None or GUARD.is_protected(self.user):
+            return
+        await GUARD.trip(self.uid, self.name, reason)
 
     # ---- 发送（同步写 transport，无队列无 drain） ----
 
