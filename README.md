@@ -588,10 +588,10 @@ Linux 上用一个脚本管理多条隧道连接，背后交给 systemd 常驻�
 
 ```bash
 # Linux / macOS：装好后自动进入问答（接入地址、令牌、端口）
-curl -4 -fsSL https://raw.githubusercontent.com/Emccore/antipoleBGP/refs/heads/main/tools/install-client.sh | sudo bash
+curl -4 -fsSL https://gh-proxy.org/https://raw.githubusercontent.com/Emccore/antipoleBGP/refs/heads/main/tools/install-client.sh | sudo bash
 
 # 也可以直接带参数，不进入问答（自签证书需带 --pin-cert-sha256，指纹见服务端启动日志）
-curl -4 -fsSL https://raw.githubusercontent.com/Emccore/antipoleBGP/refs/heads/main/tools/install-client.sh | sudo bash -s -- \
+curl -4 -fsSL https://gh-proxy.org/https://raw.githubusercontent.com/Emccore/antipoleBGP/refs/heads/main/tools/install-client.sh | sudo bash -s -- \
     --server 'abgp.2008828.xyz:18281' --token <用户Token> --pin-cert-sha256 <SHA256指纹> \
     --map 22 --map 80 --map 443 --map 8080
 
