@@ -958,7 +958,7 @@ async def run(opt):
 
 def load_config(path: str):
     """读取 ini 配置文件，返回与命令行一致的取值（未设置项为 None）。"""
-    parser = configparser.ConfigParser()
+    parser = configparser.ConfigParser(strict=False, interpolation=None)
     parser.read(path, encoding="utf-8")
     node = parser["client"] if parser.has_section("client") else parser.defaults()
 
@@ -968,7 +968,33 @@ def load_config(path: str):
         except (configparser.NoOptionError, ValueError):
             return None
 
-    maps = [parse_map(item) for item in node.get("map", "").splitlines() if item.strip()]
+    # 兼容两种多映射写法：同一 key 重复多行（antipole-c 旧写法）和缩进续行（标准 ini 多行值）
+    raw_maps = []
+    in_client = False
+    last_key = ""
+    with open(path, encoding="utf-8") as fh:
+        for raw_line in fh:
+            line = raw_line.rstrip("\r\n")
+            stripped = line.strip()
+            if not stripped or stripped.startswith(("#", ";")):
+                continue
+            if stripped.startswith("[") and stripped.endswith("]"):
+                in_client = stripped[1:-1].strip().lower() == "client"
+                last_key = ""
+                continue
+            if not in_client:
+                continue
+            if line[:1] in (" ", "\t"):
+                if last_key == "map" and stripped:
+                    raw_maps.append(stripped)
+                continue
+            if "=" in line:
+                key, _, val = line.partition("=")
+                key = key.strip().lower()
+                last_key = key
+                if key == "map" and val.strip():
+                    raw_maps.append(val.strip())
+    maps = [parse_map(item) for item in raw_maps if item.strip()]
 
     def text(key):
         try:

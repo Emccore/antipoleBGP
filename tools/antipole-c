@@ -152,7 +152,8 @@ cmd_add() {
         echo "[client]"
         echo "server = $server"
         echo "token  = $token"
-        for m in "${maps[@]}"; do echo "map    = $m"; done
+        echo "map    = ${maps[0]}"
+        for m in "${maps[@]:1}"; do echo "         $m"; done
         echo "retry  = $retry"
         echo "ping   = $ping"
         echo "stats  = $stats"
@@ -170,6 +171,11 @@ cmd_add() {
     if has_systemd; then
         systemctl enable --now "antipole@$name" >/dev/null 2>&1 \
             || die "启动失败，查看：antipole log $name"
+        sleep 2
+        if ! systemctl is-active --quiet "antipole@$name"; then
+            journalctl -u "antipole@$name" -n 15 --no-pager >&2 || true
+            die "服务未正常运行，请修复后重试：antipole log $name"
+        fi
         ok "服务已启动 antipole@$name（开机自启）"
     else
         nohup "$PY" "$CLIENT" --config "$conf" >> "$CONF_DIR/$name/client.log" 2>&1 &
