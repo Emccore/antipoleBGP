@@ -2,10 +2,10 @@
 # antipoleBGP 隧道客户端 · 一键安装（Linux / macOS）
 #
 # 用法（联网一行装完）：
-#   curl -fsSL https://raw.githubusercontent.com/Emccore/antipoleBGP/main/tools/install-client.sh | sudo bash
+#   curl -4 -fsSL https://raw.githubusercontent.com/Emccore/antipoleBGP/main/tools/install-client.sh | sudo bash
 #
 # 带参数直接建连接（不进入交互问答）：
-#   curl -fsSL ... | sudo bash -s -- --server '[2600:1:2:ff00::1]:18281' \
+#   curl -4 -fsSL ... | sudo bash -s -- --server '[2600:1:2:ff00::1]:18281' \
 #       --token <令牌> --pin-cert-sha256 <指纹> --map 8080 --map 9000 --name web
 #
 # 在源码目录里直接跑（离线/内网）：
@@ -120,9 +120,11 @@ fetch() {   # fetch <文件名> <目标>：本地（脚本同目录）优先，�
         cp "$HERE/$name" "$dest"; ok "$name（本地）"; return
     fi
     if command -v curl >/dev/null 2>&1; then
-        curl -fsSL --connect-timeout 10 "$RAW/tools/$name" -o "$dest" || die "下载失败：$RAW/tools/$name"
+        # 国内移动网络下 raw.githubusercontent.com 的 IPv6 线路可能长时间卡住，优先 IPv4 并设置总超时
+        curl -4 -fsSL --connect-timeout 10 --max-time 60 --retry 2 --retry-delay 1 "$RAW/tools/$name" -o "$dest" \
+            || die "下载失败：$RAW/tools/$name"
     elif command -v wget >/dev/null 2>&1; then
-        wget -qT 15 "$RAW/tools/$name" -O "$dest" || die "下载失败：$RAW/tools/$name"
+        wget -4 -qT 15 "$RAW/tools/$name" -O "$dest" || die "下载失败：$RAW/tools/$name"
     else
         die "系统缺少 curl/wget，无法下载；请先安装其一"
     fi
