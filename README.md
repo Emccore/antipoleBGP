@@ -588,17 +588,17 @@ Linux 上用一个脚本管理多条隧道连接，背后交给 systemd 常驻�
 
 ```bash
 # Linux / macOS：装好后自动进入问答（接入地址、令牌、端口）
-curl -4 -fsSL https://raw.githubusercontent.com/Emccore/antipoleBGP/main/tools/install-client.sh | sudo bash
+curl -4 -fsSL https://raw.githubusercontent.com/Emccore/antipoleBGP/refs/heads/main/tools/install-client.sh | sudo bash
 
 # 也可以直接带参数，不进入问答（自签证书需带 --pin-cert-sha256，指纹见服务端启动日志）
-curl -4 -fsSL https://raw.githubusercontent.com/Emccore/antipoleBGP/main/tools/install-client.sh | sudo bash -s -- \
+curl -4 -fsSL https://raw.githubusercontent.com/Emccore/antipoleBGP/refs/heads/main/tools/install-client.sh | sudo bash -s -- \
     --server 'abgp.2008828.xyz:18281' --token <用户Token> --pin-cert-sha256 <SHA256指纹> \
     --map 22 --map 80 --map 443 --map 8080
 
 # 兼容性：仅依赖 Python 3.8+ 标准库与 systemd；已在 Debian 11 / Armbian aarch64（Python 3.9）验证。
 
 # Windows：装图形客户端并创建桌面快捷方式（程序从 Releases 下载，受网络限制不入库）
-irm https://raw.githubusercontent.com/Emccore/antipoleBGP/main/tools/install-client.ps1 | iex
+irm https://raw.githubusercontent.com/Emccore/antipoleBGP/refs/heads/main/tools/install-client.ps1 | iex
 ```
 
 Windows 也可以直接下载单文件客户端：<https://github.com/Emccore/antipoleBGP/releases/latest/download/antipole-tunnel.exe>，

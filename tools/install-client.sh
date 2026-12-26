@@ -2,7 +2,7 @@
 # antipoleBGP 隧道客户端 · 一键安装（Linux / macOS）
 #
 # 用法（联网一行装完）：
-#   curl -4 -fsSL https://raw.githubusercontent.com/Emccore/antipoleBGP/main/tools/install-client.sh | sudo bash
+#   curl -4 -fsSL https://raw.githubusercontent.com/Emccore/antipoleBGP/refs/heads/main/tools/install-client.sh | sudo bash
 #
 # 带参数直接建连接（不进入交互问答）：
 #   curl -4 -fsSL ... | sudo bash -s -- --server '[2600:1:2:ff00::1]:18281' \
@@ -15,7 +15,7 @@
 set -euo pipefail
 
 # 仓库原始文件地址前缀（fork 后改这一行，或用 ANTIPOLE_RAW 覆盖）
-RAW=${ANTIPOLE_RAW:-https://raw.githubusercontent.com/Emccore/antipoleBGP/main}
+RAW=${ANTIPOLE_RAW:-https://raw.githubusercontent.com/Emccore/antipoleBGP/refs/heads/main}
 LIB_DIR=/usr/local/lib/antipole-c
 BIN=/usr/local/bin/antipole
 LEGACY_BIN=/usr/local/bin/antipole-c
