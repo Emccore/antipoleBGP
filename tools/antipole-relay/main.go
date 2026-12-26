@@ -936,16 +936,26 @@ func (relay *Relay) handleRelayConn(conn net.Conn) {
 		return
 	}
 
-	// nonce 一次性消费
-	relay.regMu.Lock()
-	pub, ok := relay.byNonce[nonce]
-	if ok {
-		delete(relay.byNonce, nonce)
-	}
-	relay.regMu.Unlock()
-	if !ok {
-		conn.Close()
-		return
+	// nonce 一次性消费。同机或低延迟客户端可能在控制通道 accept 命令被处理前就回连，
+	// 这里短暂等待注册完成，消除“客户端先回连被丢弃、随后等待 20s 超时”的竞态。
+	var pub *publicConn
+	deadline := time.Now().Add(200 * time.Millisecond)
+	for {
+		relay.regMu.Lock()
+		found, ok := relay.byNonce[nonce]
+		if ok {
+			delete(relay.byNonce, nonce)
+		}
+		relay.regMu.Unlock()
+		if ok {
+			pub = found
+			break
+		}
+		if time.Now().After(deadline) {
+			conn.Close()
+			return
+		}
+		time.Sleep(2 * time.Millisecond)
 	}
 
 	pub.mu.Lock()

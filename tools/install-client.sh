@@ -6,7 +6,7 @@
 #
 # 带参数直接建连接（不进入交互问答）：
 #   curl -fsSL ... | sudo bash -s -- --server '[2600:1:2:ff00::1]:18281' \
-#       --token <令牌> --map 8080 --map 9000 --name web
+#       --token <令牌> --pin-cert-sha256 <指纹> --map 8080 --map 9000 --name web
 #
 # 在源码目录里直接跑（离线/内网）：
 #   sudo bash tools/install-client.sh
@@ -33,7 +33,7 @@ antipoleBGP 隧道客户端一键安装（Linux / macOS）
 
   curl -fsSL <脚本地址> | sudo bash
   curl -fsSL <脚本地址> | sudo bash -s -- --server '[aaaa::1]:18281' --token <令牌> \
-        --map 8080 --map 9000 [--name web] [--cert-domain www.example.com]
+        [--pin-cert-sha256 <指纹>] --map 8080 --map 9000 [--name web] [--cert-domain www.example.com]
 
   sudo bash install-client.sh             # 源码目录内离线安装（进入交互问答）
   sudo bash install-client.sh --uninstall # 卸载（连配置与证书一起删）
@@ -42,18 +42,19 @@ EOF
 }
 
 # ---------------- 参数 ----------------
-SERVER=""; TOKEN=""; NAME="web"; CERT_DOMAIN=""; ASSUME_YES=0; UNINSTALL=0
+SERVER=""; TOKEN=""; PIN_CERT=""; NAME="web"; CERT_DOMAIN=""; ASSUME_YES=0; UNINSTALL=0
 declare -a MAPS=()
 while [ $# -gt 0 ]; do
     case "$1" in
-        --server)      SERVER=${2:-}; shift 2 ;;
-        --token)       TOKEN=${2:-}; shift 2 ;;
-        --map)         MAPS+=("${2:-}"); shift 2 ;;
-        --name)        NAME=${2:-web}; shift 2 ;;
-        --cert-domain) CERT_DOMAIN=${2:-}; shift 2 ;;
-        --uninstall)   UNINSTALL=1; shift ;;
-        -y|--yes)      ASSUME_YES=1; shift ;;
-        -h|--help)     usage ;;
+        --server)          SERVER=${2:-}; shift 2 ;;
+        --token)           TOKEN=${2:-}; shift 2 ;;
+        --pin-cert-sha256) PIN_CERT=${2:-}; shift 2 ;;
+        --map)             MAPS+=("${2:-}"); shift 2 ;;
+        --name)            NAME=${2:-web}; shift 2 ;;
+        --cert-domain)     CERT_DOMAIN=${2:-}; shift 2 ;;
+        --uninstall)       UNINSTALL=1; shift ;;
+        -y|--yes)          ASSUME_YES=1; shift ;;
+        -h|--help)         usage ;;
         *) die "未知参数：$1（--help 查看用法）" ;;
     esac
 done
@@ -165,6 +166,9 @@ if [ ${#MAPS[@]} -eq 0 ]; then
     [ -n "$raw" ] && IFS=$' ,\t' read -r -a MAPS <<< "$raw"
     [ ${#MAPS[@]} -gt 0 ] || MAPS=(22 80 443 8080 8443)
 fi
+if [ -z "$PIN_CERT" ]; then
+    PIN_CERT=$(ask "服务端证书 SHA256 指纹（自签证书必填，可信 CA 证书可回车跳过）" "")
+fi
 
 case "$NAME" in
     *[!A-Za-z0-9._-]*) die "连接名只允许字母数字与 . _ -" ;;
@@ -173,6 +177,7 @@ esac
 
 args=(add "$NAME" --server "$SERVER" --token "$TOKEN")
 for m in "${MAPS[@]}"; do args+=(--map "$m"); done
+[ -n "$PIN_CERT" ] && args+=(--pin-cert-sha256 "$PIN_CERT")
 [ -n "$CERT_DOMAIN" ] && args+=(--cert-domain "$CERT_DOMAIN")
 
 step "建立连接「$NAME」"

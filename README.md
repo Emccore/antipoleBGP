@@ -582,7 +582,7 @@ tunnel:
 
 ### 7.8 客户端管理（Linux `antipole` / Windows 安装脚本）
 
-Linux 上用一个脚本管理多条隧道连接，背后交给 systemd 常驻（无 systemd 时退回 nohup 后台）。
+Linux 上用一个脚本管理多条隧道连接，背后交给 systemd 常驻（无 systemd 时退回 nohup 后台）；安装脚本不修改系统防火墙。
 
 **一键安装（推荐）**：一条命令装好客户端、建连接、开机自启，全程问答，无需记参数。
 
@@ -590,9 +590,12 @@ Linux 上用一个脚本管理多条隧道连接，背后交给 systemd 常驻�
 # Linux / macOS：装好后自动进入问答（接入地址、令牌、端口）
 curl -fsSL https://raw.githubusercontent.com/Emccore/antipoleBGP/main/tools/install-client.sh | sudo bash
 
-# 也可以直接带参数，不进入问答
+# 也可以直接带参数，不进入问答（自签证书需带 --pin-cert-sha256，指纹见服务端启动日志）
 curl -fsSL https://raw.githubusercontent.com/Emccore/antipoleBGP/main/tools/install-client.sh | sudo bash -s -- \
-    --server '[2600:1:2:ff00::1]:18281' --token <用户Token> --map 8080 --map 9000
+    --server 'abgp.2008828.xyz:18281' --token <用户Token> --pin-cert-sha256 <SHA256指纹> \
+    --map 22 --map 80 --map 443 --map 8080
+
+# 兼容性：仅依赖 Python 3.8+ 标准库与 systemd；已在 Debian 11 / Armbian aarch64（Python 3.9）验证。
 
 # Windows：装图形客户端并创建桌面快捷方式（程序从 Releases 下载，受网络限制不入库）
 irm https://raw.githubusercontent.com/Emccore/antipoleBGP/main/tools/install-client.ps1 | iex

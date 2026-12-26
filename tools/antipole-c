@@ -6,7 +6,7 @@
 #
 #   antipole install                      安装/更新客户端与 systemd 模板
 #   antipole add <名称> --server <地址:端口> --token <令牌> [--map <端口>]...
-#                       [--cert-domain <域名>] [--cert-renew-days <天数>]
+#                       [--pin-cert-sha256 <指纹>] [--cert-domain <域名>] [--cert-renew-days <天数>]
 #   antipole del <名称>                   删除连接（含配置与证书）
 #   antipole list                         列出全部连接与运行状态
 #   antipole start|stop|restart <名称>
@@ -124,7 +124,7 @@ cmd_add() {
     local name=${1:-}; shift || true
     [ -n "$name" ] || die "用法：antipole add <名称> --server <地址:端口> --token <令牌> --map <端口>"
     [ "$name" = "${name//[^A-Za-z0-9._-]/}" ] || die "名称只允许字母数字与 . _ -"
-    local server="" token="" retry=5 ping=15 stats=10
+    local server="" token="" pin_cert="" retry=5 ping=15 stats=10
     local cert_domain="" cert_renew_days=30
     local -a maps=()
     while [ $# -gt 0 ]; do
@@ -132,6 +132,7 @@ cmd_add() {
             --server) server=${2:-}; shift 2 ;;
             --token)  token=${2:-};  shift 2 ;;
             --map)    maps+=("${2:-}"); shift 2 ;;
+            --pin-cert-sha256) pin_cert=${2:-}; shift 2 ;;
             --retry)  retry=${2:-5}; shift 2 ;;
             --ping)   ping=${2:-15}; shift 2 ;;
             --stats)  stats=${2:-10}; shift 2 ;;
@@ -155,6 +156,7 @@ cmd_add() {
         echo "retry  = $retry"
         echo "ping   = $ping"
         echo "stats  = $stats"
+        [ -n "$pin_cert" ] && echo "pin_cert_sha256 = $pin_cert"
         if [ -n "$cert_domain" ]; then
             echo "cert_domain     = $cert_domain"
             echo "cert_renew_days = $cert_renew_days"

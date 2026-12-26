@@ -1141,8 +1141,9 @@ class RelayLink:
             return
         nonce = secrets.token_hex(8)
         local_ip = session.remotes.get(port, "127.0.0.1")
-        session.send_line(f"R {nonce} {port} {local_ip}")
+        # 先让中继登记 nonce，再通知客户端回连，避免低延迟客户端抢跑触发回连超时
         await self._reply({"cmd": "accept", "id": cid, "nonce": nonce})
+        session.send_line(f"R {nonce} {port} {local_ip}")
 
     def _on_done(self, msg: dict):
         """一条管道结束：按字节数记账并释放并发计数。"""
