@@ -41,6 +41,15 @@ has_systemd() { command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system
 
 conf_path() { echo "$CONF_DIR/$1.ini"; }
 
+# 输出配置中的全部映射端口（兼容单行 map= 与缩进续行两种写法）
+cfg_maps() {
+    awk '
+        /^map[ \t]*=/ { sub(/^map[ \t]*=[ \t]*/, ""); print; inmap=1; next }
+        /^[ \t]+[^ \t]/ { if (inmap) { sub(/^[ \t]+/, ""); print } next }
+        { inmap=0 }
+    ' "$1" 2>/dev/null
+}
+
 # 从连接配置读取单项（缺省取第三个参数）
 conf_get() {
     local v; v=$(sed -n "s/^$2 *= *//p" "$(conf_path "$1")" 2>/dev/null | head -1)
@@ -234,7 +243,7 @@ cmd_list() {
         local name; name=$(basename "$conf" .ini)
         local server maps state
         server=$(sed -n 's/^server *= *//p' "$conf" | head -1)
-        maps=$(sed -n 's/^map *= *//p' "$conf" | tr '\n' ',' | sed 's/,$//')
+        maps=$(cfg_maps "$conf" | tr '\n' ',' | sed 's/,$//')
         if has_systemd; then
             unit_active "$name" && state=运行中 || state=已停止
         else
@@ -253,7 +262,7 @@ cmd_status() {
     say "连接     : $name"
     say "配置文件 : $conf"
     say "接入地址 : $(sed -n 's/^server *= *//p' "$conf" | head -1)"
-    say "映射端口 : $(sed -n 's/^map *= *//p' "$conf" | tr '\n' ' ')"
+    say "映射端口 : $(cfg_maps "$conf" | tr '\n' ' ')"
     if has_systemd; then
         say "服务状态 : $(systemctl is-active "antipole@$name" 2>/dev/null)"
         systemctl show -p MainPID --value "antipole@$name" 2>/dev/null \
