@@ -734,7 +734,7 @@ class Backdrop(QWidget):
         self._bg_source = (source or "").strip()
 
     def _blurred_cover(self, pix):
-        """把壁纸等比铺满窗口后做两级降采样柔焦，模拟 Argon 磨砂背景。"""
+        """把壁纸等比铺满窗口并保持清晰（不做降采样柔焦）。"""
         if pix is None or pix.isNull() or self.width() <= 0 or self.height() <= 0:
             return None
         key = (id(pix), self.width(), self.height())
@@ -743,13 +743,10 @@ class Backdrop(QWidget):
             return cached
         w, h = self.width(), self.height()
         cover = pix.scaled(w, h, Qt.KeepAspectRatioByExpanding, Qt.SmoothTransformation)
-        crop = cover.copy(max(0, (cover.width() - w) // 2), max(0, (cover.height() - h) // 2), w, h)
-        small = crop.scaled(max(8, w // 7), max(8, h // 7), Qt.IgnoreAspectRatio,
-                            Qt.SmoothTransformation)
-        blurred = small.scaled(w, h, Qt.IgnoreAspectRatio, Qt.SmoothTransformation)
+        clear = cover.copy(max(0, (cover.width() - w) // 2), max(0, (cover.height() - h) // 2), w, h)
         self._blur_cache.clear()
-        self._blur_cache[key] = blurred
-        return blurred
+        self._blur_cache[key] = clear
+        return clear
 
     def _draw_cover(self, p, pix, opacity):
         blurred = self._blurred_cover(pix)
@@ -3068,9 +3065,7 @@ class MainWindow(QWidget):
             return False
         renew_domain = self.cfg.get("domain", "").strip() if self.cfg.get("renew") else ""
         if self.cfg.get("renew") and not renew_domain:
-            QMessageBox.warning(self, T("antipole 客户端", "antipole Client"), T("已勾选自动续期，请填写证书域名",
-                                             "Auto renew is enabled; enter the certificate domain"))
-            return False
+            renew_domain = ""                      # 未填域名时忽略自动续期，不阻塞登录
         try:
             renew_days = max(1, int(self.cfg.get("renew_days", 30)))
         except (TypeError, ValueError):
