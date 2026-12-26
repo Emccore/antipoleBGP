@@ -119,12 +119,14 @@ fetch() {   # fetch <文件名> <目标>：本地（脚本同目录）优先，�
     if [ -n "$HERE" ] && [ -f "$HERE/$name" ]; then
         cp "$HERE/$name" "$dest"; ok "$name（本地）"; return
     fi
+    local bust="?t=$(date +%s)"
     if command -v curl >/dev/null 2>&1; then
-        # 国内移动网络下 raw.githubusercontent.com 的 IPv6 线路可能长时间卡住，优先 IPv4 并设置总超时
-        curl -4 -fsSL --connect-timeout 10 --max-time 60 --retry 2 --retry-delay 1 "$RAW/tools/$name" -o "$dest" \
-            || die "下载失败：$RAW/tools/$name"
+        # 国内移动网络下 raw.githubusercontent.com 的 IPv6 线路可能长时间卡住，优先 IPv4 并设置总超时；
+        # 附加时间戳参数绕过 Fastly 对 raw 的旧版本缓存
+        curl -4 -fsSL -H 'Cache-Control: no-cache' --connect-timeout 10 --max-time 60 --retry 2 --retry-delay 1 \
+            "$RAW/tools/$name$bust" -o "$dest" || die "下载失败：$RAW/tools/$name"
     elif command -v wget >/dev/null 2>&1; then
-        wget -4 -qT 15 "$RAW/tools/$name" -O "$dest" || die "下载失败：$RAW/tools/$name"
+        wget -4 -qT 15 "$RAW/tools/$name$bust" -O "$dest" || die "下载失败：$RAW/tools/$name"
     else
         die "系统缺少 curl/wget，无法下载；请先安装其一"
     fi
