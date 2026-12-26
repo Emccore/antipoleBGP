@@ -35,7 +35,7 @@ tunnel:
   port: 18281
   range: "tunnel"
   bind: ""
-  sni: ""                        # 证书/SAN 与客户端默认使用的域名（如 abgp.2008828.xyz）
+  sni: ""                        # 证书/SAN 与客户端默认使用的域名（如 tunnel.example.com）
   cert: ""                       # 留空则在 tls_dir 自动生成自签名证书
   key: ""
   tls_required: true             # 默认强制 TLS；仅在受控兼容场景才设 false

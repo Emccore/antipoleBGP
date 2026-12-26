@@ -592,7 +592,7 @@ curl -4 -fsSL https://gh-proxy.org/https://raw.githubusercontent.com/Emccore/ant
 
 # 也可以直接带参数，不进入问答（自签证书需带 --pin-cert-sha256，指纹见服务端启动日志）
 curl -4 -fsSL https://gh-proxy.org/https://raw.githubusercontent.com/Emccore/antipoleBGP/refs/heads/main/tools/install-client.sh | sudo bash -s -- \
-    --server 'abgp.2008828.xyz:18281' --token <用户Token> --pin-cert-sha256 <SHA256指纹> \
+    --server 'tunnel.example.com:18281' --token <用户Token> --pin-cert-sha256 <SHA256指纹> \
     --map 22 --map 80 --map 443 --map 8080
 
 # 兼容性：仅依赖 Python 3.8+ 标准库与 systemd；已在 Debian 11 / Armbian aarch64（Python 3.9）验证。
@@ -750,14 +750,14 @@ abuse:
 * **一键扩容**：`antipole scrub add-node <名称> <主机> [--share N] [--ports P1,P2] [--remote root@主机] [--ssh-port 22]`，自动写入主节点配置、均衡份额、分配死端口、签发证书并生成安装包；指定 `--remote` 时通过主节点 SSH 密钥自动上传并启用 `antipole-scrub-replica.service`（需新节点预先信任主节点公钥）。
 * **命令化运维**（主节点 `antipole scrub`，全部可重复执行）：
   * `show` / `check` / `status|start|stop|restart`：拓扑、计数、配置校验、服务生命周期；
-  * `tls-init --domain abgp.2008828.xyz --advertise abgp.2008828.xyz`：初始化/轮换主节点 mTLS 证书与域名 SAN，复用现有 CA；
+  * `tls-init --domain tunnel.example.com --advertise tunnel.example.com`：初始化/轮换主节点 mTLS 证书与域名 SAN，复用现有 CA；
   * `sync-node <名称> | --all`：用当前主配置重新生成并上传从节点配置/证书/程序，重启并检查从服务；
   * `remove-node <名称> [--remote]`：从主配置移除节点，可选远程停服并清理；
   * `limits --max-mbps N --quota-gb N [--no-sync]`：调整单机限速/月配额并同步全部从节点；
   * `reset-usage <名称> | --all [--counters]`：清零从节点本月用量与主节点计数；
   * `test-security` / `test-performance [--seconds N]`：mTLS 拒绝、身份绑定、文件权限、死端口限速与 UDS 延迟的命令化自检。
 * **独立入口模式**：仍保留 `entry_port` + `target` 的单入口转发原型，用于本机回环测试。
-* 接入域名：`abgp.2008828.xyz`（AAAA 指向隧道接入地址；控制面 mTLS 主证书含该域名 SAN，从节点通过该域名回连）。
+* 接入域名：`tunnel.example.com`（AAAA 指向隧道接入地址；控制面 mTLS 主证书含该域名 SAN，从节点通过该域名回连）。
 * 客户端侧攻击清洗与 Ping 误伤处理：异常断线由客户端清空半开连接与缓冲，重连等待加入随机抖动；
   延迟与可达性改用应用层 PING/PONG（`RTT` 随状态输出），容忍窗放宽到 4 个心跳周期 + 10 秒，
   不依赖易被限速/过滤的 ICMP Ping，链路短时丢包不再误判断线。
@@ -868,7 +868,7 @@ scrape_configs:
 | 版本   | 说明                                                                                                                                                                                                                                                                                                                                                                                 |
 | ---- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | V3.29.0 | 安全评估 F-01～F-10 修复：① 隧道控制面/数据面默认强制 TLS（未配置证书时自动生成自签名证书并输出 SHA256 指纹），客户端默认校验证书，支持 `--pin-cert-sha256` 指纹固定，仅显式 `--no-tls` 才允许明文并告警，未加密连接拒绝回传证书私钥；② Xray 每用户新增 blackhole 规则封禁回环/私网/链路本地/元数据地址，内核 nft 对隧道来源输出/转发增加第二道私网封禁；③ 单用户映射上限 32、全站映射上限 4096，映射端口改为按用户静态 `/128` + 端口精确放行（ufw/nft 双后端）并按地址撤销；④ 隧道与管理面防爆破按 IP+令牌标识封禁、合法令牌可自解封，管理/注册登录 Guard 分离，支持 `server.trust_proxy_from` 可信代理；⑤ 统一安全默认值为 512 并发/300 新建速率并在配置为 0 时告警；⑥ 口令策略升级（至少 10 位、至少三类字符、常见口令黑名单、128 位上限、旧版 SHA-256 哈希 2027-01-31 截止），登录响应默认不返回凭据，新增 `/api/account/rotate` 自助轮换 VLESS UUID/WG 密钥/隧道令牌；⑦ 安装脚本固定镜像白名单、REMOTE_SHA256 校验、acme.sh 固定版本与 SHA256 校验，dnsctl 全面去除 shell=True；⑧ 认证前缓冲硬上限 4KB 并暂停读取；⑨ 隧道停止改为完整异步收尾（关闭会话/中继子进程/后台任务），`test_smoke` 增加超时与清理 |
-| V3.28.0 | 域名接入与全命令化运维：① 清洗控制面与 mTLS 主证书启用 `abgp.2008828.xyz` 域名 SAN，`advertise_host`/`master_host` 切换为域名，从节点经域名回连注册与死端口引流；② 新增 `antipole scrub tls-init / sync-node / remove-node / limits / reset-usage / test-security / test-performance`，从节点配置生成、证书签发、SSH 部署、限额调整、用量清零与安全性能自检均由命令控制；③ 客户端占位符、DNS 示例与文档统一域名/占位地址；④ 全量重写 Git 历史并强制推送，清除旧提交中的真实节点地址、主机名与死端口信息 |
+| V3.28.0 | 域名接入与全命令化运维：① 清洗控制面与 mTLS 主证书启用 `tunnel.example.com` 域名 SAN，`advertise_host`/`master_host` 切换为域名，从节点经域名回连注册与死端口引流；② 新增 `antipole scrub tls-init / sync-node / remove-node / limits / reset-usage / test-security / test-performance`，从节点配置生成、证书签发、SSH 部署、限额调整、用量清零与安全性能自检均由命令控制；③ 客户端占位符、DNS 示例与文档统一域名/占位地址；④ 全量重写 Git 历史并强制推送，清除旧提交中的真实节点地址、主机名与死端口信息 |
 | V3.27.2 | 漏洞排查与仓库清理：① 主节点控制口新增 mTLS 证书 CN 与从节点身份绑定，并强制认证后才能上报统计，防止合法证书节点冒用其他节点身份或伪造配额状态；② `add-node` 对主机名、`--remote`、端口、份额做严格格式校验，阻断 YAML/OpenSSL 配置注入与 SSH/SCP 参数注入；③ 从公开 README 与 DNS 示例中移除真实从节点地址、死端口与主节点 IPv6；④ 补交中继 mTLS 拨号超时 3 秒修改；⑤ 清理服务器与本地含控制令牌、私钥的临时文件并收紧旧备份权限 |
 | V3.27.1 | 安全与性能测试修复：① 令牌桶初始突发收紧到 64KB 以内，死端口 5 秒实测 S2 从 97.2Mbps 降到 76.5Mbps（严格不超过 80Mbps 标称值）；② 主节点到高延迟从节点（S1 无证书握手均值约 546ms）的清洗 mTLS 拨号超时从 1.5s 放宽到 3s，避免并发引流时丢连接；③ Python 兜底路径同步放宽到 3s |
 | V3.27.0 | 清洗集群加固与一键扩容：① 控制口与死端口全链路 mTLS（CA 签发主从双向证书，TLS 1.2+，Go 中继与 Python 兜底路径均使用主节点证书校验从节点）；② 每个从节点独立令牌桶限速 80Mbps（全连接共享）与 100GB 自然月配额，用量持久化到 `usage_file`，配额用尽后心跳标记 `quota_exhausted` 并自动从引流池剔除，跨重启不超发；③ `antipole scrub add-node <名称> <主机>` 一键添加从节点：自动分配死端口/份额、签发 mTLS 证书、生成安装包，支持 `--remote root@主机` 通过 SSH 密钥自动上传并启动 systemd 服务；④ 真机 mTLS 引流复测通过（S1 18 条 / S2 19 条），本地限速与配额截断测试通过；⑤ 现有隧道控制面/中继仍为明文（未影响存量客户端），Cloudflare Pages 部署待提供账号凭据 |
