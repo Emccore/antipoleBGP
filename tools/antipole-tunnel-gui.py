@@ -1924,18 +1924,6 @@ class MainWindow(QWidget):
         c.setContentsMargins(34, 26, 34, 22)
         c.setSpacing(10)
 
-        brand = QHBoxLayout()
-        brand.setAlignment(Qt.AlignCenter)
-        logo = QLabel("A")
-        logo.setFixedSize(34, 34)
-        logo.setAlignment(Qt.AlignCenter)
-        logo.setStyleSheet("background: #5e72e4; color: #ffffff; border-radius: 6px;"
-                           "font-size: 16px; font-weight: 600;")
-        brand.addWidget(logo)
-        brand.addWidget(_label("antipole", "brandName"))
-        c.addLayout(brand)
-        c.addSpacing(2)
-
         ava_row = QHBoxLayout()
         ava_row.setAlignment(Qt.AlignCenter)
         ava = RoundAvatar(72)

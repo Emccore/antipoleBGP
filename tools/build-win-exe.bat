@@ -9,6 +9,7 @@ rem 隧道客户端由图形界面在运行时动态加载（importlib），PyIn
 rem 它的依赖，必须逐个显式声明，否则打包后一运行就报 ModuleNotFoundError
 python -m PyInstaller --noconfirm --onefile --windowed ^
     --name antipole-tunnel ^
+    --icon "%CD%\tools\assets\antipole.ico" ^
     --hidden-import PyQt5.sip ^
     --hidden-import argparse ^
     --hidden-import base64 ^
