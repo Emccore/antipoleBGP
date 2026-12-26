@@ -310,8 +310,15 @@ async def tunnel_flow():
     print(f"  超长帧保护生效：会话已断开（上限 {oversize - 1} 字节）")
 
     writer.close()
+    try:
+        lw.close()          # 3.12 起 Server.wait_closed() 会等所有连接结束，必须先关用户侧连接
+    except (OSError, RuntimeError):
+        pass
     echo_srv.close()
-    await echo_srv.wait_closed()
+    try:
+        await asyncio.wait_for(echo_srv.wait_closed(), 5)
+    except asyncio.TimeoutError:
+        pass
     await edge.tunnel_stop_async()
 
 
